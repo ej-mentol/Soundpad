@@ -12,6 +12,8 @@
 #include <KeyValues.h>
 #include <strsafe.h>
 #include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <unordered_map>
 
@@ -227,7 +229,7 @@ CReactionEditDialog::CReactionEditDialog(vgui::Panel* parent, CSoundpadFrame* ma
 #if SOUNDPAD_ENABLE_DSP
 	m_pCheckReverb = new vgui::CheckButton(this, "CheckReverb", "Reverb Echo (Bunker FX)");
 	m_pCheckZigzag = new vgui::CheckButton(this, "CheckZigzag", "Zigzag Tremolo (Chat FX)");
-	m_pLabelFxHint = new vgui::Label(this, "FxHint", "Reverb / Zigzag apply to WAV only; MP3 and OGG play unprocessed.");
+	m_pLabelFxHint = new vgui::Label(this, "FxHint", "Reverb / Zigzag apply to WAV only; MP3 plays unprocessed and OGG has no local monitor (broadcast only).");
 #endif
 
 	m_pBtnTest = new vgui::Button(this, "BtnTest", "Test (Play/Speak)");
@@ -253,7 +255,7 @@ CReactionEditDialog::CReactionEditDialog(vgui::Panel* parent, CSoundpadFrame* ma
 				m_pComboActionType->ActivateItemByRow(2);
 				m_pLabelSound->SetText("TTS Phrase:");
 				m_pEntrySound->SetText(r.soundPath.substr(4).c_str());
-				m_pLabelHint->SetText("Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name%");
+				m_pLabelHint->SetText("Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name% (name = local player)");
 			}
 			else if (r.soundPath.rfind("macro:", 0) == 0 || r.soundPath.rfind("seq:", 0) == 0)
 			{
@@ -457,7 +459,7 @@ void CReactionEditDialog::OnTextChanged(vgui::Panel* panel)
 		if (actType == 2)
 		{
 			m_pLabelSound->SetText("TTS Phrase:");
-			m_pLabelHint->SetText("Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name%");
+			m_pLabelHint->SetText("Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name% (name = local player)");
 		}
 		else if (actType == 1)
 		{
@@ -486,7 +488,7 @@ void CReactionEditDialog::OnItemSelected(vgui::Panel* panel)
 		if (actType == 2)
 		{
 			m_pLabelSound->SetText("TTS Phrase:");
-			m_pLabelHint->SetText("Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name%");
+			m_pLabelHint->SetText("Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name% (name = local player)");
 		}
 		else if (actType == 1)
 		{
@@ -758,7 +760,7 @@ CSequenceStepDialog::CSequenceStepDialog(vgui::Panel* parent, CSoundpadFrame* ma
 #if SOUNDPAD_ENABLE_DSP
 	m_pCheckReverb = new vgui::CheckButton(this, "CheckReverb", "Reverb Echo");
 	m_pCheckZigzag = new vgui::CheckButton(this, "CheckZigzag", "Zigzag Tremolo");
-	m_pLabelFxHint = new vgui::Label(this, "FxHint", "Reverb / Zigzag apply to WAV only.");
+	m_pLabelFxHint = new vgui::Label(this, "FxHint", "Reverb / Zigzag apply to WAV only; OGG has no local monitor (broadcast only).");
 #endif
 
 	m_pBtnSave = new vgui::Button(this, "BtnSave", "Save Step");
@@ -917,7 +919,7 @@ void CSequenceStepDialog::OnCommand(const char* command)
 		st.startSec = 0.0f;
 		st.endSec = 0.0f;
 #endif
-		st.repeats = (std::max)(1, atoi(bReps));
+		st.repeats = (std::max)(1, (std::min)(atoi(bReps), 64));
 		st.pauseAfterSec = static_cast<float>(atof(bPause));
 		st.pitchStep = static_cast<float>(atof(bPStep));
 #if SOUNDPAD_ENABLE_DSP
@@ -1132,6 +1134,53 @@ void CManualBanDialog::OnCommand(const char* command)
 // -------------------------------------------------------------------------------------------------
 // Main Soundpad Frame
 // -------------------------------------------------------------------------------------------------
+class CSoundpadCategoryTree final : public vgui::TreeView
+{
+public:
+	CSoundpadCategoryTree(vgui::Panel* parent, CSoundpadFrame* owner)
+		: vgui::TreeView(parent, "CatTree"), m_owner(owner)
+	{
+		SetDragEnabledItems(true);
+	}
+
+	void GenerateDragDataForItem(int itemIndex, KeyValues* msg) override
+	{
+		KeyValues* data = GetItemData(itemIndex);
+		if (data && msg)
+			msg->SetString("soundpad_category", data->GetString("cat", ""));
+	}
+
+	bool IsItemDroppable(int itemIndex, CUtlVector<KeyValues*>& msglist) override
+	{
+		KeyValues* target = GetItemData(itemIndex);
+		if (!target || msglist.Count() == 0 || !msglist[0])
+			return false;
+
+		const char* sourcePath = msglist[0]->GetString("soundpad_category", "");
+		const char* targetPath = target->GetString("cat", "");
+		if (!sourcePath[0] || !targetPath[0] || _stricmp(targetPath, sourcePath) == 0)
+			return false;
+
+		const size_t sourceLength = strlen(sourcePath);
+		if (strncmp(targetPath, sourcePath, sourceLength) == 0 &&
+			(targetPath[sourceLength] == '/' || targetPath[sourceLength] == '\\'))
+			return false;
+		return true;
+	}
+
+	void OnItemDropped(int itemIndex, CUtlVector<KeyValues*>& msglist) override
+	{
+		KeyValues* target = GetItemData(itemIndex);
+		if (!m_owner || !target || msglist.Count() == 0 || !msglist[0])
+			return;
+		m_owner->MoveCategoryNodeByDrop(msglist[0]->GetString("soundpad_category", ""),
+			target->GetString("cat", ""));
+	}
+
+private:
+	CSoundpadFrame* m_owner;
+};
+
 CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	: BaseClass(parent, "SoundpadFrame")
 {
@@ -1154,6 +1203,8 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	m_pCheckMute->AddActionSignalTarget(this);
 
 	int initMv = static_cast<int>(CSoundpadConfig::Get().GetMasterVolume() * 100.0f + 0.5f);
+	SoundEngine_SetMasterVolume(static_cast<float>(initMv) / 100.0f);
+	SoundEngine_SetMuted(CSoundpadConfig::Get().IsMuted());
 	char mvBuf[32] = {};
 	StringCchPrintfA(mvBuf, sizeof(mvBuf), "Master: %d%%", initMv);
 	m_pMasterVolLabel = new vgui::Label(this, "MasterVolLabel", mvBuf);
@@ -1200,13 +1251,15 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	DebuLog("CSoundpadFrame: creating Tab 1 controls");
 	// Left: Category Section
 	m_pCatHeader = new vgui::Label(m_pTabSoundpad, "CatHeader", "Categories");
-	m_pCatTree = new vgui::TreeView(m_pTabSoundpad, "CatTree");
+	m_pCatTree = new CSoundpadCategoryTree(m_pTabSoundpad, this);
 	m_pCatTree->SetAllowMultipleSelections(false);
 	m_pCatTree->EnableExpandTreeOnLeftClick(true);
 	m_pCatTree->AddActionSignalTarget(this);
 
 	m_pBtnAddCat = new vgui::Button(m_pTabSoundpad, "BtnAddCat", "+ Category", this, "add_category");
 	m_pBtnAddCat->AddActionSignalTarget(this);
+	m_pBtnDeleteCat = new vgui::Button(m_pTabSoundpad, "BtnDeleteCat", "Delete Empty", this, "delete_category");
+	m_pBtnDeleteCat->AddActionSignalTarget(this);
 
 	// Right: Sound List Section
 	m_pSoundHeader = new vgui::Label(m_pTabSoundpad, "SoundHeader", "Sound Library");
@@ -1237,6 +1290,10 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	m_pSoundList->AddColumnHeader(6, "pitch", "Pitch", 45, 0);
 	m_pSoundList->AddColumnHeader(7, "path", "File Path", 180, vgui::ListPanel::COLUMN_RESIZEWITHWINDOW);
 	m_pSoundList->AddColumnHeader(8, "status", "State", 55, 0);
+	m_pSoundList->SetColumnSortable(1, true);
+	m_pSoundList->SetColumnSortable(3, true);
+	m_pSoundList->SetColumnSortable(4, true);
+	m_pSoundList->SetColumnSortable(7, true);
 	m_pSoundList->AddActionSignalTarget(this);
 
 	// Bottom: Controls
@@ -1246,10 +1303,10 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	m_pBtnQueue = new vgui::Button(m_pTabSoundpad, "BtnQueue", "Queue", this, "play_queue");
 	m_pBtnQueue->AddActionSignalTarget(this);
 
-	m_pBtnPreview = new vgui::Button(m_pTabSoundpad, "BtnPreview", "Preview", this, "preview");
+	m_pBtnPreview = new vgui::Button(m_pTabSoundpad, "BtnPreview", "Preview (Local)", this, "preview");
 	m_pBtnPreview->AddActionSignalTarget(this);
 
-	m_pBtnStop = new vgui::Button(m_pTabSoundpad, "BtnStop", "Stop", this, "stop");
+	m_pBtnStop = new vgui::Button(m_pTabSoundpad, "BtnStop", "Stop Preview", this, "stop");
 	m_pBtnStop->AddActionSignalTarget(this);
 
 	m_pBtnRandom = new vgui::Button(m_pTabSoundpad, "BtnRandom", "Random", this, "random");
@@ -1269,11 +1326,11 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 
 
 	m_pCheckDblClickPreview = new vgui::CheckButton(m_pTabSoundpad, "CheckDblClickPreview", "Dbl-click = Preview");
-	m_pCheckDblClickPreview->SetSelected(true);
+	m_pCheckDblClickPreview->SetSelected(CSoundpadConfig::Get().GetDblClickPreview());
 	m_pCheckDblClickPreview->AddActionSignalTarget(this);
 
 	m_pCheckAutoHide = new vgui::CheckButton(m_pTabSoundpad, "CheckAutoHide", "Auto-hide in gameplay");
-	m_pCheckAutoHide->SetSelected(sp_autohide ? (sp_autohide->value > 0.0f) : true);
+	m_pCheckAutoHide->SetSelected(CSoundpadConfig::Get().GetAutoHide());
 	m_pCheckAutoHide->AddActionSignalTarget(this);
 
 	m_pStatusLabel = new vgui::Label(m_pTabSoundpad, "StatusLabel", "Status: Ready");
@@ -1388,7 +1445,7 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	// ==============================================================================================
 	m_pTtsEngineLabel = new vgui::Label(m_pTabTTS, "TtsEngineLabel", "TTS Engine:");
 	m_pComboTtsEngine = new vgui::ComboBox(m_pTabTTS, "ComboTtsEngine", 2, false);
-	m_pComboTtsEngine->AddItem("Klatter Formant (R.E.P.O. Robotic Cadence)", new KeyValues("data", "engine", "klatter"));
+	m_pComboTtsEngine->AddItem("Klatter Formant", new KeyValues("data", "engine", "klatter"));
 	m_pComboTtsEngine->AddItem("Windows SAPI 5 (Natural / Multilingual)", new KeyValues("data", "engine", "sapi"));
 
 	const std::string& curEngine = CSoundpadConfig::Get().GetTtsEngine();
@@ -1432,32 +1489,34 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	m_pTtsVolLabel = new vgui::Label(m_pTabTTS, "TtsVolLabel", "Volume: 1.00");
 	m_pTtsVolSlider = new vgui::Slider(m_pTabTTS, "TtsVolSlider");
 	m_pTtsVolSlider->SetRange(1, 100);
-	m_pTtsVolSlider->SetValue(static_cast<int>((sp_tts_volume ? sp_tts_volume->value : 1.0f) * 100.0f), false);
+	m_pTtsVolSlider->SetValue(static_cast<int>(CSoundpadConfig::Get().GetTtsVolume() * 100.0f + 0.5f), false);
 	m_pTtsVolSlider->AddActionSignalTarget(this);
 
 	m_pTtsPitchLabel = new vgui::Label(m_pTabTTS, "TtsPitchLabel", "Base Pitch: 1.00");
 	m_pTtsPitchSlider = new vgui::Slider(m_pTabTTS, "TtsPitchSlider");
 	m_pTtsPitchSlider->SetRange(50, 200);
-	m_pTtsPitchSlider->SetValue(static_cast<int>((sp_tts_pitch ? sp_tts_pitch->value : 1.0f) * 100.0f), false);
+	m_pTtsPitchSlider->SetValue(static_cast<int>(CSoundpadConfig::Get().GetTtsPitch() * 100.0f + 0.5f), false);
 	m_pTtsPitchSlider->AddActionSignalTarget(this);
+	SyncTtsControls();
 
-	m_pCheckTtsRepoJitter = new vgui::CheckButton(m_pTabTTS, "CheckTtsRepoJitter", "R.E.P.O. Robotic Pitch Jitter (Discrete steps on vowels)");
-	m_pCheckTtsRepoJitter->SetSelected(!sp_tts_jitter || sp_tts_jitter->value > 0.0f);
-	m_pCheckTtsRepoJitter->AddActionSignalTarget(this);
+	m_pCheckTtsPitchJitter = new vgui::CheckButton(m_pTabTTS, "CheckTtsPitchJitter", "Word Pitch Jitter (Discrete steps)");
+	m_pCheckTtsPitchJitter->SetSelected(CSoundpadConfig::Get().GetTtsJitter());
+	m_pCheckTtsPitchJitter->AddActionSignalTarget(this);
 
 	m_pCheckTtsWhisper = new vgui::CheckButton(m_pTabTTS, "CheckTtsWhisper", "Whisper Synthesis (Bandpass Formant Noise)");
-	m_pCheckTtsWhisper->SetSelected(sp_tts_whisper && sp_tts_whisper->value > 0.0f);
+	m_pCheckTtsWhisper->SetSelected(CSoundpadConfig::Get().GetTtsWhisper());
 	m_pCheckTtsWhisper->AddActionSignalTarget(this);
 
 	m_pCheckTtsAutoSay = new vgui::CheckButton(m_pTabTTS, "CheckTtsAutoSay", "Auto-voice all in-game chat messages");
-	m_pCheckTtsAutoSay->SetSelected(sp_tts_autosay && sp_tts_autosay->value > 0.0f);
+	m_pCheckTtsAutoSay->SetSelected(CSoundpadConfig::Get().GetTtsAutoSay());
 	m_pCheckTtsAutoSay->AddActionSignalTarget(this);
 
 	m_pCheckTtsRandomStyle = new vgui::CheckButton(m_pTabTTS, "CheckTtsRandomStyle", "Random voice style at start (Regular / Squeak / Whisper)");
 	m_pCheckTtsRandomStyle->SetSelected(CSoundpadConfig::Get().GetTtsRandomStyle());
 	m_pCheckTtsRandomStyle->AddActionSignalTarget(this);
 
-	m_pTtsHintLabel = new vgui::Label(m_pTabTTS, "TtsHintLabel", "Chat command: tts <text> | Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name%");
+	m_pTtsHintLabel = new vgui::Label(m_pTabTTS, "TtsHintLabel", "Chat command: tts <text> | Tokens: %hp%, %armor%, %dmg%, %killer%, %victim%, %deaths%, %kills%, %map%, %name% (name = local player)");
+	m_pTtsTokenNote = new vgui::Label(m_pTabTTS, "TtsTokenNote", "%name% currently expands to the local player, not the spectated player.");
 
 #ifdef SOUNDPAD_ENABLE_STEAMID_BAN_LIST
 	// ==============================================================================================
@@ -1506,6 +1565,7 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	m_pContextMenu->AddMenuItem("delete_sound", "Delete Sound", "delete_sound", this);
 	m_pContextMenu->AddSeparator();
 	m_pContextMenu->AddMenuItem("add_category", "New Category...", "add_category", this);
+	m_pContextMenu->AddMenuItem("delete_empty_category", "Delete Empty Category", "delete_category", this);
 	m_pContextMenu->AddMenuItem("save_config", "Save Library (soundpad.vdf)", "save_config", this);
 
 	m_pReactionContextMenu = new vgui::Menu(this, "ReactionContextMenu");
@@ -1600,6 +1660,7 @@ void CSoundpadFrame::OnClose()
 {
 	g_bOpenedFromCommand = false;
 	g_bReopenOnGameUI = false;
+	FlushSettings();
 	BaseClass::OnClose();
 }
 
@@ -1607,6 +1668,7 @@ void CSoundpadFrame::OnCloseFrameButtonPressed()
 {
 	g_bOpenedFromCommand = false;
 	g_bReopenOnGameUI = false;
+	FlushSettings();
 	BaseClass::OnCloseFrameButtonPressed();
 }
 
@@ -1669,6 +1731,7 @@ void CSoundpadFrame::RefreshCategories()
 	KeyValues* kvAll = new KeyValues("root");
 	kvAll->SetString("text", "All Sounds");
 	kvAll->SetString("cat", "All");
+	kvAll->SetInt("droppable", 1);
 	int rootID = m_pCatTree->AddItem(kvAll, -1);
 	kvAll->deleteThis();
 	if (rootID >= 0)
@@ -1680,39 +1743,36 @@ void CSoundpadFrame::RefreshCategories()
 	}
 
 	const auto& cats = CSoundpadConfig::Get().GetRootCategories();
-	for (const auto& c : cats)
+	int selectedItemID = (_stricmp(m_selectedCategory.c_str(), "All") == 0) ? rootID : -1;
+	auto addCategoryNodes = [&](auto&& self, const std::vector<CategoryNode>& nodes, int parentID,
+		const std::string& parentPath) -> void
 	{
-		KeyValues* kv = new KeyValues("cat");
-		kv->SetString("text", c.name.c_str());
-		kv->SetString("cat", c.name.c_str());
-		int catID = m_pCatTree->AddItem(kv, rootID);
-		kv->deleteThis();
-		if (catID >= 0)
+		for (const auto& category : nodes)
 		{
-			m_pCatTree->SetItemFgColor(catID, textColor);
-			m_pCatTree->SetItemBgColor(catID, bgColor);
-			m_pCatTree->SetItemSelectionTextColor(catID, selectFg);
-			m_pCatTree->SetItemSelectionBgColor(catID, selectBg);
-		}
+			const std::string path = parentPath.empty() ? category.name : parentPath + "/" + category.name;
+			KeyValues* kv = new KeyValues("category");
+			kv->SetString("text", category.name.c_str());
+			kv->SetString("cat", path.c_str());
+			kv->SetInt("droppable", 1);
+			int categoryID = m_pCatTree->AddItem(kv, parentID);
+			kv->deleteThis();
+			if (categoryID < 0)
+				continue;
 
-		for (const auto& sub : c.subcategories)
-		{
-			KeyValues* subKv = new KeyValues("subcat");
-			subKv->SetString("text", sub.name.c_str());
-			subKv->SetString("cat", sub.name.c_str());
-			int subID = m_pCatTree->AddItem(subKv, catID);
-			subKv->deleteThis();
-			if (subID >= 0)
-			{
-				m_pCatTree->SetItemFgColor(subID, textColor);
-				m_pCatTree->SetItemBgColor(subID, bgColor);
-				m_pCatTree->SetItemSelectionTextColor(subID, selectFg);
-				m_pCatTree->SetItemSelectionBgColor(subID, selectBg);
-			}
+			m_pCatTree->SetItemFgColor(categoryID, textColor);
+			m_pCatTree->SetItemBgColor(categoryID, bgColor);
+			m_pCatTree->SetItemSelectionTextColor(categoryID, selectFg);
+			m_pCatTree->SetItemSelectionBgColor(categoryID, selectBg);
+			if (_stricmp(m_selectedCategory.c_str(), path.c_str()) == 0)
+				selectedItemID = categoryID;
+			self(self, category.subcategories, categoryID, path);
+			m_pCatTree->ExpandItem(categoryID, true);
 		}
-		m_pCatTree->ExpandItem(catID, true);
-	}
+	};
+	addCategoryNodes(addCategoryNodes, cats, rootID, "");
 	m_pCatTree->ExpandItem(rootID, true);
+	if (selectedItemID >= 0)
+		m_pCatTree->AddSelectedItem(selectedItemID, true, false, true);
 }
 
 static inline char SafeToLower(char c)
@@ -2309,7 +2369,7 @@ void CSoundpadFrame::PlaySelected(bool enqueue)
 		StringCchPrintfA(msg, sizeof(msg), "[Soundpad] Error: Sound file '%s' not found on disk!\n", s->path.c_str());
 		if (gEngfuncs.Con_Printf)
 			gEngfuncs.Con_Printf(msg);
-		m_pStatusLabel->SetText("ERROR: Sound file MISSING!");
+		ShowStatus("ERROR: Sound file MISSING!");
 		return;
 	}
 
@@ -2331,7 +2391,7 @@ void CSoundpadFrame::PlayLocalPreview()
 		StringCchPrintfA(msg, sizeof(msg), "[Soundpad] Error: Sound file '%s' not found for preview!\n", s->path.c_str());
 		if (gEngfuncs.Con_Printf)
 			gEngfuncs.Con_Printf(msg);
-		m_pStatusLabel->SetText("ERROR: Preview failed - file MISSING!");
+		ShowStatus("ERROR: Preview failed - file MISSING!");
 		return;
 	}
 
@@ -2347,8 +2407,8 @@ void CSoundpadFrame::PlayLocalPreview()
 
 void CSoundpadFrame::StopPlayback()
 {
-	SoundEngine_Stop();
-	m_pStatusLabel->SetText("Status: Ready (Idle)");
+	SoundEngine_StopPreview();
+	ShowStatus("Status: Local preview stopped");
 }
 
 void CSoundpadFrame::PlayRandom()
@@ -2400,10 +2460,14 @@ void CSoundpadFrame::OnCommand(const char* command)
 	{
 		OnAddCategory();
 	}
+	else if (_stricmp(command, "delete_category") == 0)
+	{
+		OnDeleteCategory();
+	}
 	else if (_stricmp(command, "save_config") == 0)
 	{
 		CSoundpadConfig::Get().Save(true);
-		m_pStatusLabel->SetText("Status: Library saved to soundpad.vdf.");
+		ShowStatus("Status: Library saved to soundpad.vdf.");
 	}
 	else if (_stricmp(command, "set_hotkey") == 0)
 	{
@@ -2564,7 +2628,7 @@ void CSoundpadFrame::OnCommand(const char* command)
 		{
 			float vol = static_cast<float>(m_pTtsVolSlider->GetValue()) / 100.0f;
 			float pitch = static_cast<float>(m_pTtsPitchSlider->GetValue()) / 100.0f;
-			bool jitter = m_pCheckTtsRepoJitter->IsSelected();
+			bool jitter = m_pCheckTtsPitchJitter->IsSelected();
 			bool whisper = m_pCheckTtsWhisper->IsSelected();
 			bool localOnly = (_stricmp(command, "tts_preview") == 0);
 			bool randStyle = m_pCheckTtsRandomStyle ? m_pCheckTtsRandomStyle->IsSelected() : false;
@@ -2573,9 +2637,11 @@ void CSoundpadFrame::OnCommand(const char* command)
 			SoundEngine_SpeakTTS(formatted.c_str(), vol, pitch, jitter, whisper, localOnly, true, randStyle, true);
 			if (m_pStatusLabel)
 			{
-				char status[128] = {};
-				snprintf(status, sizeof(status), "TTS: %s (vol=%.2f, pitch=%.2f)", localOnly ? "Preview" : "Broadcasting", vol, pitch);
-				m_pStatusLabel->SetText(status);
+				char status[160] = {};
+				char preview[96] = {};
+				StringCchPrintfA(preview, sizeof(preview), "%.80s", formatted.c_str());
+				snprintf(status, sizeof(status), "TTS %s: %s", localOnly ? "preview" : "broadcast", preview);
+				ShowStatus(status);
 			}
 		}
 	}
@@ -2898,11 +2964,52 @@ void CSoundpadFrame::OnDeleteSound()
 void CSoundpadFrame::OnAddCategory()
 {
 	m_dialogAction = DialogAction::AddCategory;
+	m_addCategoryParent = (_stricmp(m_selectedCategory.c_str(), "All") == 0) ? "" : m_selectedCategory;
 	SafeCloseDialog(m_hInputDialog);
 
-	m_hInputDialog = new vgui::InputDialog(this, "New Category", "Enter category name:");
+	const bool addSubcategory = !m_addCategoryParent.empty();
+	m_hInputDialog = new vgui::InputDialog(this,
+		addSubcategory ? "New Subcategory" : "New Category",
+		addSubcategory ? "Enter subcategory name:" : "Enter category name:");
 	m_hInputDialog->AddActionSignalTarget(this);
 	m_hInputDialog->DoModal();
+}
+
+void CSoundpadFrame::OnDeleteCategory()
+{
+	if (m_selectedCategory.empty() || _stricmp(m_selectedCategory.c_str(), "All") == 0)
+	{
+		ShowStatus("Status: select a category first.");
+		return;
+	}
+
+	if (!CSoundpadConfig::Get().DeleteEmptyCategory(m_selectedCategory))
+	{
+		ShowStatus("Status: category isn't empty; move its sounds and subcategories first.");
+		return;
+	}
+
+	m_selectedCategory = "All";
+	RefreshCategories();
+	RefreshSoundList();
+	ShowStatus("Status: empty category deleted.");
+}
+
+bool CSoundpadFrame::MoveCategoryNodeByDrop(const std::string& sourcePath, const std::string& targetParentPath)
+{
+	if (!CSoundpadConfig::Get().MoveCategory(sourcePath, targetParentPath))
+	{
+		if (m_pStatusLabel)
+			ShowStatus("Status: category can't be moved there (duplicate name or parent cycle).");
+		return false;
+	}
+
+	m_selectedCategory = "All";
+	RefreshCategories();
+	RefreshSoundList();
+	if (m_pStatusLabel)
+		ShowStatus("Status: category moved.");
+	return true;
 }
 
 void CSoundpadFrame::OnMoveToCategory()
@@ -2914,27 +3021,14 @@ void CSoundpadFrame::OnMoveToCategory()
 	// live in any category. Require a concrete category so the source is known.
 	if (m_selectedCategory.empty() || _stricmp(m_selectedCategory.c_str(), "All") == 0)
 	{
-		m_pStatusLabel->SetText("Status: select a concrete category (not All Sounds) before moving.");
+		ShowStatus("Status: select a concrete category (not All Sounds) before moving.");
 		return;
 	}
 
 	m_dialogAction = DialogAction::MoveToCategory;
 	SafeCloseDialog(m_hInputDialog);
 
-	std::string prompt = "Move selected sound(s) to category:";
-	const auto& cats = CSoundpadConfig::Get().GetRootCategories();
-	if (!cats.empty())
-	{
-		prompt += " ";
-		for (size_t i = 0; i < cats.size() && i < 8; ++i)
-		{
-			if (i)
-				prompt += ", ";
-			prompt += cats[i].name;
-		}
-		if (cats.size() > 8)
-			prompt += ", ...";
-	}
+	std::string prompt = "Enter destination category path (for example Half-Life/Barney):";
 
 	m_hInputDialog = new vgui::InputDialog(this, "Move to Category", prompt.c_str());
 	m_hInputDialog->AddActionSignalTarget(this);
@@ -2986,11 +3080,11 @@ void CSoundpadFrame::MoveSelectedSoundsToCategory(const std::string& targetCateg
 
 		char status[192] = {};
 		StringCchPrintfA(status, sizeof(status), "Status: moved %d sound(s) to '%s'.", static_cast<int>(moved), target.c_str());
-		m_pStatusLabel->SetText(status);
+		ShowStatus(status);
 	}
 	else
 	{
-		m_pStatusLabel->SetText("Status: nothing moved (same category or sound not found).");
+		ShowStatus("Status: nothing moved (same category or sound not found).");
 	}
 }
 
@@ -3047,7 +3141,21 @@ void CSoundpadFrame::OnInputCompleted(KeyValues* kv)
 	{
 		if (m_dialogAction == DialogAction::AddCategory)
 		{
-			if (*text) { CSoundpadConfig::Get().AddCategory(text); RefreshCategories(); }
+			if (*text)
+			{
+				if (CSoundpadConfig::Get().AddCategory(text, m_addCategoryParent))
+				{
+					m_selectedCategory = m_addCategoryParent.empty() ? text : m_addCategoryParent + "/" + text;
+					RefreshCategories();
+					RefreshSoundList();
+					ShowStatus("Status: category added.");
+				}
+				else
+				{
+					ShowStatus("Status: category name is invalid or already exists here.");
+				}
+			}
+			m_addCategoryParent.clear();
 		}
 		else if (m_dialogAction == DialogAction::AddSeqName)
 		{
@@ -3114,7 +3222,9 @@ void CSoundpadFrame::OnInputCanceled()
 	// Cancelled dialogs must not leave a pending action or target list behind.
 	m_dialogAction = DialogAction::None;
 	m_dialogTargets.clear();
+	m_addCategoryParent.clear();
 }
+
 void CSoundpadFrame::OnOpenContextMenu(int itemID)
 {
 	vgui::Panel* activePage = m_pTabSheet ? m_pTabSheet->GetActivePage() : nullptr;
@@ -3303,6 +3413,8 @@ int CSoundpadFrame::AddSoundFolder(const std::string& rawPath, const std::string
 	}
 
 	int count = 0;
+	CSoundpadConfig& config = CSoundpadConfig::Get();
+	config.BeginBatch();
 	for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec))
 	{
 		if (entry.is_regular_file(ec))
@@ -3314,6 +3426,7 @@ int CSoundpadFrame::AddSoundFolder(const std::string& rawPath, const std::string
 			}
 		}
 	}
+	config.EndBatch();
 
 	char msg[256] = {};
 	StringCchPrintfA(msg, sizeof(msg), "[Soundpad] Imported %d sound(s) into category '%s'.\n", count, cat.c_str());
@@ -3364,10 +3477,12 @@ void CSoundpadFrame::OnTreeViewItemSelected(int itemIndex)
 	if (!kv)
 		return;
 
-	const char* catName = kv->GetString("cat", "All");
-	if (m_selectedCategory != catName)
+	const char* categoryPath = kv->GetString("cat", "All");
+	if (m_pBtnAddCat)
+		m_pBtnAddCat->SetText(_stricmp(categoryPath, "All") == 0 ? "+ Category" : "+ Subcategory");
+	if (m_selectedCategory != categoryPath)
 	{
-		m_selectedCategory = catName;
+		m_selectedCategory = categoryPath;
 		RefreshSoundList();
 	}
 }
@@ -3439,6 +3554,8 @@ void CSoundpadFrame::OnSliderMoved(KeyValues* kv)
 		int val = m_pMasterVolSlider->GetValue();
 		float mv = static_cast<float>(val) / 100.0f;
 		SoundEngine_SetMasterVolume(mv);
+		CSoundpadConfig::Get().SetMasterVolume(mv);
+		MarkSettingsDirty();
 
 		char buf[32] = {};
 		StringCchPrintfA(buf, sizeof(buf), "Master: %d%%", val);
@@ -3462,6 +3579,8 @@ void CSoundpadFrame::OnSliderMoved(KeyValues* kv)
 		StringCchPrintfA(buf, sizeof(buf), "Volume: %.2f", vol);
 		m_pTtsVolLabel->SetText(buf);
 		if (sp_tts_volume) sp_tts_volume->value = vol;
+		CSoundpadConfig::Get().SetTtsVolume(vol);
+		MarkSettingsDirty();
 		return;
 	}
 	if (pCaller == m_pTtsPitchSlider)
@@ -3471,6 +3590,8 @@ void CSoundpadFrame::OnSliderMoved(KeyValues* kv)
 		StringCchPrintfA(buf, sizeof(buf), "Base Pitch: %.2f", pitch);
 		m_pTtsPitchLabel->SetText(buf);
 		if (sp_tts_pitch) sp_tts_pitch->value = pitch;
+		CSoundpadConfig::Get().SetTtsPitch(pitch);
+		MarkSettingsDirty();
 		return;
 	}
 
@@ -3512,36 +3633,57 @@ void CSoundpadFrame::OnCheckButtonChecked(KeyValues* kv)
 		return;
 
 	vgui::Panel* pCaller = reinterpret_cast<vgui::Panel*>(kv ? kv->GetPtr("panel", nullptr) : nullptr);
+	if (pCaller == m_pCheckDblClickPreview)
+	{
+		CSoundpadConfig::Get().SetDblClickPreview(m_pCheckDblClickPreview->IsSelected());
+		MarkSettingsDirty();
+		return;
+	}
 	if (pCaller == m_pCheckAutoHide)
 	{
-		if (sp_autohide) sp_autohide->value = m_pCheckAutoHide->IsSelected() ? 1.0f : 0.0f;
+		bool enabled = m_pCheckAutoHide->IsSelected();
+		if (sp_autohide) sp_autohide->value = enabled ? 1.0f : 0.0f;
+		CSoundpadConfig::Get().SetAutoHide(enabled);
+		MarkSettingsDirty();
 		return;
 	}
 	if (pCaller == m_pCheckTtsAutoSay)
 	{
-		if (sp_tts_autosay) sp_tts_autosay->value = m_pCheckTtsAutoSay->IsSelected() ? 1.0f : 0.0f;
+		bool enabled = m_pCheckTtsAutoSay->IsSelected();
+		if (sp_tts_autosay) sp_tts_autosay->value = enabled ? 1.0f : 0.0f;
+		CSoundpadConfig::Get().SetTtsAutoSay(enabled);
+		MarkSettingsDirty();
 		return;
 	}
-	if (pCaller == m_pCheckTtsRepoJitter)
+	if (pCaller == m_pCheckTtsPitchJitter)
 	{
-		if (sp_tts_jitter) sp_tts_jitter->value = m_pCheckTtsRepoJitter->IsSelected() ? 1.0f : 0.0f;
+		bool enabled = m_pCheckTtsPitchJitter->IsSelected();
+		if (sp_tts_jitter) sp_tts_jitter->value = enabled ? 1.0f : 0.0f;
+		CSoundpadConfig::Get().SetTtsJitter(enabled);
+		MarkSettingsDirty();
 		return;
 	}
 	if (pCaller == m_pCheckTtsWhisper)
 	{
-		if (sp_tts_whisper) sp_tts_whisper->value = m_pCheckTtsWhisper->IsSelected() ? 1.0f : 0.0f;
+		bool enabled = m_pCheckTtsWhisper->IsSelected();
+		if (sp_tts_whisper) sp_tts_whisper->value = enabled ? 1.0f : 0.0f;
+		CSoundpadConfig::Get().SetTtsWhisper(enabled);
+		MarkSettingsDirty();
 		return;
 	}
 	if (pCaller == m_pCheckMute)
 	{
 		bool muted = m_pCheckMute->IsSelected();
 		SoundEngine_SetMuted(muted);
+		CSoundpadConfig::Get().SetMuted(muted);
+		CSoundpadConfig::Get().Save();
 		return;
 	}
 	if (pCaller == m_pCheckTtsRandomStyle)
 	{
 		bool randStyle = m_pCheckTtsRandomStyle->IsSelected();
 		CSoundpadConfig::Get().SetTtsRandomStyle(randStyle);
+		MarkSettingsDirty();
 		return;
 	}
 #ifdef SOUNDPAD_ENABLE_STEAMID_BAN_LIST
@@ -3549,6 +3691,7 @@ void CSoundpadFrame::OnCheckButtonChecked(KeyValues* kv)
 	{
 		bool dotStop = m_pCheckDotStop->IsSelected();
 		CSoundpadConfig::Get().SetDotStopEnabled(dotStop);
+		MarkSettingsDirty();
 		return;
 	}
 #endif
@@ -3728,6 +3871,53 @@ void CSoundpadFrame::OnKeyCodeTyped(vgui::KeyCode code)
 	BaseClass::OnKeyCodeTyped(code);
 }
 
+void CSoundpadFrame::SyncTtsControls()
+{
+	const float pitch = CSoundpadConfig::Get().GetTtsPitch();
+	const float volume = CSoundpadConfig::Get().GetTtsVolume();
+	if (m_pTtsPitchSlider)
+		m_pTtsPitchSlider->SetValue(static_cast<int>(pitch * 100.0f + 0.5f), false);
+	if (m_pTtsPitchLabel)
+	{
+		char buf[32] = {};
+		StringCchPrintfA(buf, sizeof(buf), "Base Pitch: %.2f", pitch);
+		m_pTtsPitchLabel->SetText(buf);
+	}
+	if (m_pTtsVolSlider)
+		m_pTtsVolSlider->SetValue(static_cast<int>(volume * 100.0f + 0.5f), false);
+	if (m_pTtsVolLabel)
+	{
+		char buf[32] = {};
+		StringCchPrintfA(buf, sizeof(buf), "Volume: %.2f", volume);
+		m_pTtsVolLabel->SetText(buf);
+	}
+}
+
+void CSoundpadFrame::MarkSettingsDirty()
+{
+	m_settingsDirty = true;
+	m_settingsSaveAt = std::chrono::duration<double>(
+		std::chrono::steady_clock::now().time_since_epoch()).count() + 0.4;
+}
+
+void CSoundpadFrame::FlushSettings()
+{
+	if (!m_settingsDirty)
+		return;
+	m_settingsDirty = false;
+	CSoundpadConfig::Get().Save();
+}
+
+void CSoundpadFrame::ShowStatus(const char* text, double seconds)
+{
+	if (!m_pStatusLabel || !text)
+		return;
+	m_statusOverride = text;
+	m_statusOverrideUntil = std::chrono::duration<double>(
+		std::chrono::steady_clock::now().time_since_epoch()).count() + seconds;
+	m_pStatusLabel->SetText(m_statusOverride.c_str());
+}
+
 void CSoundpadFrame::OnThink()
 {
 	BaseClass::OnThink();
@@ -3742,20 +3932,32 @@ void CSoundpadFrame::OnThink()
 	}
 
 	// Update Volume label
-	float vol = static_cast<float>(m_pVolSlider->GetValue()) / 100.0f;
-	char volBuf[32] = {};
-	StringCchPrintfA(volBuf, sizeof(volBuf), "Vol: %.2f", vol);
-	m_pVolLabel->SetText(volBuf);
+	if (m_pVolSlider && m_pVolLabel)
+	{
+		float vol = static_cast<float>(m_pVolSlider->GetValue()) / 100.0f;
+		char volBuf[32] = {};
+		StringCchPrintfA(volBuf, sizeof(volBuf), "Vol: %.2f", vol);
+		m_pVolLabel->SetText(volBuf);
+	}
 
 	// Update Pitch label
-	float pitch = static_cast<float>(m_pPitchSlider->GetValue()) / 100.0f;
-	char pitchBuf[32] = {};
-	StringCchPrintfA(pitchBuf, sizeof(pitchBuf), "Pitch: %.2f", pitch);
-	m_pPitchLabel->SetText(pitchBuf);
+	if (m_pPitchSlider && m_pPitchLabel)
+	{
+		float pitch = static_cast<float>(m_pPitchSlider->GetValue()) / 100.0f;
+		char pitchBuf[32] = {};
+		StringCchPrintfA(pitchBuf, sizeof(pitchBuf), "Pitch: %.2f", pitch);
+		m_pPitchLabel->SetText(pitchBuf);
+	}
 
 	// Update Status Label
 	PlaybackStatus st = SoundEngine_GetStatus();
-	if (st.isPlaying)
+	const double statusNow = std::chrono::duration<double>(
+		std::chrono::steady_clock::now().time_since_epoch()).count();
+	if (m_pStatusLabel && !m_statusOverride.empty() && statusNow < m_statusOverrideUntil)
+	{
+		m_pStatusLabel->SetText(m_statusOverride.c_str());
+	}
+	else if (m_pStatusLabel && st.isPlaying)
 	{
 		char stBuf[160] = {};
 		if (st.isDucking)
@@ -3775,10 +3977,13 @@ void CSoundpadFrame::OnThink()
 		}
 		m_pStatusLabel->SetText(stBuf);
 	}
-	else
+	else if (m_pStatusLabel)
 	{
 		m_pStatusLabel->SetText("Status: Ready (Idle)");
 	}
+
+	if (m_settingsDirty && statusNow >= m_settingsSaveAt)
+		FlushSettings();
 
 	// Update dynamic playback state in Sound List
 	if (m_pSoundList)
@@ -3898,8 +4103,9 @@ void CSoundpadFrame::PerformLayout()
 	const int contentH = (std::max)(100, th - topY - bottomH - margin);
 
 	m_pCatHeader->SetBounds(margin, topY, catWidth, 20);
-	m_pCatTree->SetBounds(margin, topY + 22, catWidth, contentH - 22 - 28);
-	m_pBtnAddCat->SetBounds(margin, topY + contentH - 24, catWidth, 24);
+	m_pCatTree->SetBounds(margin, topY + 22, catWidth, contentH - 22 - 52);
+	m_pBtnAddCat->SetBounds(margin, topY + contentH - 48, catWidth, 22);
+	m_pBtnDeleteCat->SetBounds(margin, topY + contentH - 24, catWidth, 22);
 
 	const int soundX = margin + catWidth + margin;
 	const int soundW = (std::max)(150, tw - soundX - margin);
@@ -3922,8 +4128,8 @@ void CSoundpadFrame::PerformLayout()
 	int curX = margin;
 	m_pBtnPlay->SetBounds(curX, bottomY, 80, 26); curX += 84;
 	m_pBtnQueue->SetBounds(curX, bottomY, 70, 26); curX += 74;
-	m_pBtnPreview->SetBounds(curX, bottomY, 75, 26); curX += 79;
-	m_pBtnStop->SetBounds(curX, bottomY, 65, 26); curX += 69;
+	m_pBtnPreview->SetBounds(curX, bottomY, 105, 26); curX += 109;
+	m_pBtnStop->SetBounds(curX, bottomY, 95, 26); curX += 99;
 	m_pBtnRandom->SetBounds(curX, bottomY, 75, 26); curX += 83;
 
 	m_pVolLabel->SetBounds(curX, bottomY, 60, 26); curX += 62;
@@ -4015,7 +4221,7 @@ void CSoundpadFrame::PerformLayout()
 	m_pTtsPitchLabel->SetBounds(16, ttsY, 100, 24);
 	m_pTtsPitchSlider->SetBounds(120, ttsY, 220, 24); ttsY += 32;
 
-	m_pCheckTtsRepoJitter->SetBounds(16, ttsY, 450, 24); ttsY += 26;
+	m_pCheckTtsPitchJitter->SetBounds(16, ttsY, 450, 24); ttsY += 26;
 	m_pCheckTtsWhisper->SetBounds(16, ttsY, 450, 24); ttsY += 26;
 	if (m_pCheckTtsRandomStyle)
 	{
@@ -4023,7 +4229,8 @@ void CSoundpadFrame::PerformLayout()
 	}
 	m_pCheckTtsAutoSay->SetBounds(16, ttsY, 450, 24); ttsY += 32;
 
-	m_pTtsHintLabel->SetBounds(16, ttsY, ttsW - 32, 24);
+	m_pTtsHintLabel->SetBounds(16, ttsY, ttsW - 32, 20); ttsY += 22;
+	m_pTtsTokenNote->SetBounds(16, ttsY, ttsW - 32, 18);
 
 #ifdef SOUNDPAD_ENABLE_STEAMID_BAN_LIST
 	// ==============================================================================================

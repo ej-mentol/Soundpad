@@ -19,6 +19,7 @@
 #endif
 
 void SafeConPrintf(const char* fmt, ...);
+void SoundEngine_QueueWorkerLog(const char* message);
 
 namespace Sapi
 {
@@ -47,7 +48,10 @@ static void LogSapi(const char* fmt, ...)
 	vsnprintf(buf, sizeof(buf), fmt, args);
 	va_end(args);
 	OutputDebugStringA(buf);
-	::SafeConPrintf("%s", buf);
+	if (g_soundpadBackgroundThread)
+		SoundEngine_QueueWorkerLog(buf);
+	else
+		SafeConPrintf("%s", buf);
 }
 
 struct ScopedCOM

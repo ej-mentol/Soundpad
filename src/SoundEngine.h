@@ -63,8 +63,11 @@ bool SoundEngine_PlayEx(const char* relativePath, const SoundPlayParams& params)
 // Plays in-memory PCM mono audio buffer directly into voice datagram and/or local preview
 bool SoundEngine_PlayPCM(const int16_t* pcm, size_t numSamples, int sampleRate, const SoundPlayParams& params, const char* identifier = "In-Memory PCM");
 
+// Enqueues a silent PCM track (used for sequence pauseAfterSec gaps).
+bool SoundEngine_EnqueueSilence(float seconds);
+
 // Synthesizes speech with Klatter formant engine and plays into voice datagram or local preview
-bool SoundEngine_SpeakTTS(const char* text, float volume = 1.0f, float pitch = 1.0f, bool repoRandomPitch = true, bool whisper = false, bool localOnly = false, bool priorityInterleave = true, bool randomStyle = false, bool enqueue = true);
+bool SoundEngine_SpeakTTS(const char* text, float volume = 1.0f, float pitch = 1.0f, bool pitchJitter = false, bool whisper = false, bool localOnly = false, bool priorityInterleave = true, bool randomStyle = false, bool enqueue = true);
 
 // Master Volume & Mute control
 void SoundEngine_SetMasterVolume(float vol);
@@ -77,6 +80,10 @@ float SoundEngine_GetWaveDuration(const char* relativePath);
 
 // Stops active playback immediately and flushes the queue.
 void SoundEngine_Stop();
+// Stops only the UI's local in-memory preview, leaving voice playback and queues untouched.
+void SoundEngine_StopPreview();
+// Stops the track that is playing now and keeps the pending queue intact.
+bool SoundEngine_StopCurrent();
 
 // Stops a specific track by its ID (if supported by VoiceExtension3)
 bool SoundEngine_StopTrack(uint32_t trackId);
@@ -100,6 +107,10 @@ bool SoundEngine_IsVoiceBound();
 
 // Called from HUD_Frame for diagnostic frame counting and telemetry.
 void SoundEngine_OnHudFrame(double time);
+// Drains completed TTS and local-monitor work on the game thread.
+void SoundEngine_ProcessPending();
+// Queues worker-thread diagnostics for console output from HUD_Frame.
+void SoundEngine_QueueWorkerLog(const char* message);
 
 // Query playback status for UI display.
 PlaybackStatus SoundEngine_GetStatus();

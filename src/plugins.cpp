@@ -25,6 +25,7 @@
 #include <event_api.h>
 #include <com_model.h>
 #include <r_studioint.h>
+#include <ref_params.h>
 
 cl_enginefunc_t gEngfuncs = { 0 };
 cl_exportfuncs_t gExportfuncs = { 0 };
@@ -62,6 +63,7 @@ extern int g_iEngineType;
 // DLL notifications run inside the Ldr critical region. They only record a
 // pending reload here; the actual interface work happens on the game thread.
 static std::atomic<bool> g_pendingVoiceReload{ false };
+static std::atomic<bool> g_pendingVoiceUnloaded{ false };
 static std::atomic<bool> g_pendingVguiReload{ false };
 static void ProcessPendingModuleNotifications();
 
@@ -163,6 +165,9 @@ cvar_t* sp_medic_auto = nullptr;
 cvar_t* sp_debug = nullptr;
 
 static void (*g_originalHudFrame)(double) = nullptr;
+static HUD_CALCREF_FUNC g_originalCalcRefdef = nullptr;
+static int g_currentViewEntity = 0;
+static int g_currentMaxClients = 0;
 
 static uint32_t g_lastDamageBits = 0;
 static int g_lastDamageTaken = 0;
@@ -273,6 +278,31 @@ static bool InitVGuiInterfaces(const char* moduleName, CreateInterfaceFn* factor
 
 CVGUI2Extension_ClientVGUICallbacks g_ClientVGUICallbacks;
 
+// Re-applies persisted settings to the runtime after a config load or a map
+// change; the mute flag otherwise lives only in SoundEngine's static state.
+static void ApplyConfigToRuntime()
+{
+	CSoundpadConfig& config = CSoundpadConfig::Get();
+	if (sp_tts_pitch)
+		sp_tts_pitch->value = config.GetTtsPitch();
+	if (sp_tts_volume)
+		sp_tts_volume->value = config.GetTtsVolume();
+	if (sp_autohide)
+		sp_autohide->value = config.GetAutoHide() ? 1.0f : 0.0f;
+	if (sp_tts_jitter)
+		sp_tts_jitter->value = config.GetTtsJitter() ? 1.0f : 0.0f;
+	if (sp_tts_whisper)
+		sp_tts_whisper->value = config.GetTtsWhisper() ? 1.0f : 0.0f;
+	if (sp_tts_autosay)
+		sp_tts_autosay->value = config.GetTtsAutoSay() ? 1.0f : 0.0f;
+	if (sp_tts_random_style)
+		sp_tts_random_style->value = config.GetTtsRandomStyle() ? 1.0f : 0.0f;
+	SoundEngine_SetMasterVolume(config.GetMasterVolume());
+	SoundEngine_SetMuted(config.IsMuted());
+	if (g_hSoundpadFrame.Get())
+		g_hSoundpadFrame->SyncTtsControls();
+}
+
 void CVGUI2Extension_ClientVGUICallbacks::Initialize(CreateInterfaceFn* factories, int count)
 {
 	if (!InitVGuiInterfaces("Soundpad", factories, count))
@@ -283,6 +313,7 @@ void CVGUI2Extension_ClientVGUICallbacks::Initialize(CreateInterfaceFn* factorie
 	}
 
 	CSoundpadConfig::Get().Load();
+	ApplyConfigToRuntime();
 	if (gEngfuncs.Cvar_Set)
 	{
 		const std::string& eng = CSoundpadConfig::Get().GetTtsEngine();
@@ -308,6 +339,7 @@ void CVGUI2Extension_GameUICallbacks::Initialize(CreateInterfaceFn* factories, i
 	}
 
 	CSoundpadConfig::Get().Load();
+	ApplyConfigToRuntime();
 	if (gEngfuncs.Cvar_Set)
 	{
 		const std::string& eng = CSoundpadConfig::Get().GetTtsEngine();
@@ -342,6 +374,7 @@ void CVGUI2Extension_GameUICallbacks::HideGameUI(VGUI2Extension_CallbackContext*
 	if (g_hSoundpadFrame && g_hSoundpadFrame->IsVisible())
 	{
 		g_hSoundpadFrame->SetVisible(false);
+		g_hSoundpadFrame->FlushSettings();
 	}
 }
 
@@ -350,6 +383,9 @@ void CVGUI2Extension_GameUICallbacks::DisconnectFromServer(VGUI2Extension_Callba
 	DebuLog("DisconnectFromServer: server transition / disconnect, stopping all audio playback");
 	SoundEngine_Stop();
 	CGameState::Get().Reset();
+	ApplyConfigToRuntime();
+	g_currentViewEntity = 0;
+	g_currentMaxClients = 0;
 	g_lastDamageBits = 0;
 	g_lastDamageTaken = 0;
 	g_lastDamageTime = 0.0;
@@ -366,6 +402,9 @@ void CVGUI2Extension_GameUICallbacks::LoadingStarted(const char*& resourceType, 
 	DebuLog("LoadingStarted: level loading started, stopping audio playback");
 	SoundEngine_Stop();
 	CGameState::Get().Reset();
+	ApplyConfigToRuntime();
+	g_currentViewEntity = 0;
+	g_currentMaxClients = 0;
 	g_lastDamageBits = 0;
 	g_lastDamageTaken = 0;
 	g_lastDamageTime = 0.0;
@@ -941,7 +980,7 @@ static bool CheckAndFireReaction(ReactionEventType evType, const std::string& pa
 		std::string formatted = CGameState::Get().FormatTokens(phrase);
 		float vol = (selected->volume > 0.0f) ? selected->volume : (sp_tts_volume ? sp_tts_volume->value : 1.0f);
 		float pitch = (selected->pitch > 0.0f) ? selected->pitch : (sp_tts_pitch ? sp_tts_pitch->value : 1.0f);
-		bool jitter = (!sp_tts_jitter || sp_tts_jitter->value > 0.0f);
+		bool jitter = (sp_tts_jitter && sp_tts_jitter->value > 0.0f);
 		bool whisper = (sp_tts_whisper && sp_tts_whisper->value > 0.0f);
 		bool randStyle = (sp_tts_random_style && sp_tts_random_style->value > 0.0f) || CSoundpadConfig::Get().GetTtsRandomStyle();
 
@@ -1005,10 +1044,13 @@ void SoundEngine_PlaySequence(const SequenceItem& seq)
 		return;
 
 	bool first = true;
-	for (const auto& step : seq.steps)
+	for (size_t stepIndex = 0; stepIndex < seq.steps.size(); ++stepIndex)
 	{
+		const SequenceStep& step = seq.steps[stepIndex];
+		const bool isLastStep = (stepIndex + 1 == seq.steps.size());
+		const int repeats = (std::max)(1, (std::min)(step.repeats, 64));
 		float curPitch = step.pitch;
-		for (int rep = 0; rep < step.repeats; ++rep)
+		for (int rep = 0; rep < repeats; ++rep)
 		{
 			SoundPlayParams p;
 			p.volume = step.volume;
@@ -1022,9 +1064,14 @@ void SoundEngine_PlaySequence(const SequenceItem& seq)
 			p.fxReverb = step.fxReverb;
 			p.fxZigzag = step.fxZigzag;
 
-			SoundEngine_PlayEx(step.soundPath.c_str(), p);
+			const bool played = SoundEngine_PlayEx(step.soundPath.c_str(), p);
 			first = false;
 			curPitch += step.pitchStep;
+
+			// Do not append a silent tail after the very last repeat.
+			const bool lastRepeat = (rep + 1 == repeats) && isLastStep;
+			if (played && !lastRepeat && step.pauseAfterSec > 0.0f && SoundEngine_IsVoiceBound())
+				SoundEngine_EnqueueSilence(step.pauseAfterSec);
 		}
 	}
 }
@@ -1034,6 +1081,7 @@ static pfnUserMsgHook g_pfnUserMsg_DeathMsg = nullptr;
 static pfnUserMsgHook g_pfnUserMsg_SayText = nullptr;
 static pfnUserMsgHook g_pfnUserMsg_TextMsg = nullptr;
 static pfnUserMsgHook g_pfnUserMsg_Health = nullptr;
+static pfnUserMsgHook g_pfnUserMsg_Battery = nullptr;
 
 static void SP_Medic_f();
 
@@ -1042,7 +1090,7 @@ static int __MsgFunc_Health(const char* pszName, int iSize, void* pbuf)
 	if (pbuf && iSize > 0)
 	{
 		SafeBufferReader reader(pbuf, iSize);
-		int hp = (iSize >= 2) ? reader.ReadShort() : reader.ReadByte();
+		int hp = (g_iEngineType == ENGINE_SVENGINE) ? reader.ReadLong() : reader.ReadByte();
 
 		int oldHp = CGameState::Get().GetHealth();
 		CGameState::Get().SetHealth(hp);
@@ -1056,12 +1104,22 @@ static int __MsgFunc_Health(const char* pszName, int iSize, void* pbuf)
 	return g_pfnUserMsg_Health ? g_pfnUserMsg_Health(pszName, iSize, pbuf) : 1;
 }
 
+static int __MsgFunc_Battery(const char* pszName, int iSize, void* pbuf)
+{
+	if (pbuf && iSize >= 2)
+	{
+		SafeBufferReader reader(pbuf, iSize);
+		CGameState::Get().SetArmor(reader.ReadShort());
+	}
+	return g_pfnUserMsg_Battery ? g_pfnUserMsg_Battery(pszName, iSize, pbuf) : 1;
+}
+
 static int __MsgFunc_Damage(const char* pszName, int iSize, void* pbuf)
 {
 	if (pbuf && iSize >= 6)
 	{
 		SafeBufferReader reader(pbuf, iSize);
-		int armor = reader.ReadByte();
+		reader.ReadByte(); // armor absorbed by this hit; current AP comes from "Battery"
 		int damage = reader.ReadByte();
 		uint32_t bits = static_cast<uint32_t>(reader.ReadLong());
 		g_lastDamageBits = bits;
@@ -1076,7 +1134,6 @@ static int __MsgFunc_Damage(const char* pszName, int iSize, void* pbuf)
 		cl_entity_t* local = gEngfuncs.GetLocalPlayer ? gEngfuncs.GetLocalPlayer() : nullptr;
 		int hp = (local && local->player != 0) ? static_cast<int>(local->curstate.health) : 100;
 		CGameState::Get().SetHealth(hp);
-		CGameState::Get().SetArmor(armor);
 		CGameState::Get().RecordDamage(damage, bits, "world");
 
 		if (damage > 0)
@@ -1212,6 +1269,8 @@ static bool TryParsePitchToken(const std::string& token, float& outPitch)
 	else
 	{
 		// Integer percentage: 50 -> 0.5, 80 -> 0.8, 100 -> 1.0, 120 -> 1.2, 150 -> 1.5
+		if (val >= 4.0 && val <= 24.0)
+			return false; // neither a useful multiplier nor a meaningful percentage
 		if (val <= 3.0)
 			outPitch = static_cast<float>(val); // 1 -> 1.0, 2 -> 2.0
 		else
@@ -1493,7 +1552,7 @@ static void DispatchChatMessage(const std::string& rawMsg, int clientIndex = -1)
 				SafeConPrintf("[Soundpad] Playback stopped by chat command '%s' from %s (#%d, SteamID: %llu)\n",
 					trimmedBody.c_str(), senderName.c_str(), clientIndex, static_cast<unsigned long long>(senderSteamID));
 			}
-			SoundEngine_Stop();
+			SoundEngine_StopCurrent();
 			return;
 		}
 	}
@@ -1675,7 +1734,7 @@ static void DispatchChatMessage(const std::string& rawMsg, int clientIndex = -1)
 
 			float vol = sp_tts_volume ? sp_tts_volume->value : 1.0f;
 			float pitch = (customTtsPitch > 0.0f) ? customTtsPitch : (sp_tts_pitch ? sp_tts_pitch->value : 1.0f);
-			bool jitter = (!sp_tts_jitter || sp_tts_jitter->value > 0.0f);
+			bool jitter = (sp_tts_jitter && sp_tts_jitter->value > 0.0f);
 			bool whisper = (sp_tts_whisper && sp_tts_whisper->value > 0.0f);
 			std::string formatted = CGameState::Get().FormatTokens(ttsText);
 			// Player chat TTS queues cleanly behind other speech
@@ -1687,7 +1746,7 @@ static void DispatchChatMessage(const std::string& rawMsg, int clientIndex = -1)
 	{
 		float vol = sp_tts_volume ? sp_tts_volume->value : 1.0f;
 		float pitch = sp_tts_pitch ? sp_tts_pitch->value : 1.0f;
-		bool jitter = (!sp_tts_jitter || sp_tts_jitter->value > 0.0f);
+		bool jitter = (sp_tts_jitter && sp_tts_jitter->value > 0.0f);
 		bool whisper = (sp_tts_whisper && sp_tts_whisper->value > 0.0f);
 		std::string formatted = CGameState::Get().FormatTokens(chatBody);
 		// Player chat autosay queues cleanly behind other speech
@@ -1808,16 +1867,33 @@ static int __MsgFunc_TextMsg(const char* pszName, int iSize, void* pbuf)
 	return g_pfnUserMsg_TextMsg ? g_pfnUserMsg_TextMsg(pszName, iSize, pbuf) : 1;
 }
 
-static void InstallUserMsgHooks()
+static void EnsureUserMsgHook(const char* name, pfnUserMsgHook* previous, pfnUserMsgHook hook)
 {
-	if (!g_pMetaHookAPI)
+	if (!g_pMetaHookAPI || !g_pMetaHookAPI->HookUserMsg)
 		return;
 
-	g_pfnUserMsg_Damage = g_pMetaHookAPI->HookUserMsg("Damage", __MsgFunc_Damage);
-	g_pfnUserMsg_DeathMsg = g_pMetaHookAPI->HookUserMsg("DeathMsg", __MsgFunc_DeathMsg);
-	g_pfnUserMsg_SayText = g_pMetaHookAPI->HookUserMsg("SayText", __MsgFunc_SayText);
-	g_pfnUserMsg_TextMsg = g_pMetaHookAPI->HookUserMsg("TextMsg", __MsgFunc_TextMsg);
-	g_pfnUserMsg_Health = g_pMetaHookAPI->HookUserMsg("Health", __MsgFunc_Health);
+	// The client DLL can re-register its user messages on a new map. Re-check
+	// the current function every HUD_Init and only wrap it when it is not ours.
+	if (g_pMetaHookAPI->FindUserMsgHook)
+	{
+		usermsg_t* msg = g_pMetaHookAPI->FindUserMsgHook(name);
+		if (!msg || msg->function == hook)
+			return;
+	}
+
+	pfnUserMsgHook old = g_pMetaHookAPI->HookUserMsg(name, hook);
+	if (old && old != hook)
+		*previous = old;
+}
+
+static void InstallUserMsgHooks()
+{
+	EnsureUserMsgHook("Damage", &g_pfnUserMsg_Damage, __MsgFunc_Damage);
+	EnsureUserMsgHook("DeathMsg", &g_pfnUserMsg_DeathMsg, __MsgFunc_DeathMsg);
+	EnsureUserMsgHook("SayText", &g_pfnUserMsg_SayText, __MsgFunc_SayText);
+	EnsureUserMsgHook("TextMsg", &g_pfnUserMsg_TextMsg, __MsgFunc_TextMsg);
+	EnsureUserMsgHook("Health", &g_pfnUserMsg_Health, __MsgFunc_Health);
+	EnsureUserMsgHook("Battery", &g_pfnUserMsg_Battery, __MsgFunc_Battery);
 }
 
 static void RegisterVGUI2ExtensionCallbacks()
@@ -1837,11 +1913,19 @@ static void RegisterVGUI2ExtensionCallbacks()
 // VGUI2Extension are never entered from inside the loader lock.
 static void ProcessPendingModuleNotifications()
 {
+	// Unload cleanup runs on the game thread: it takes the queue mutexes that
+	// must not be touched from inside the loader lock.
+	if (g_pendingVoiceUnloaded.exchange(false))
+	{
+		SoundEngine_OnVoiceExtensionUnloaded();
+	}
+
 	if (g_pendingVoiceReload.exchange(false))
 	{
 		if (VoiceExtension_IsLoaded() && !SoundEngine_IsVoiceBound())
 		{
-			SoundEngine_Shutdown();
+			// Init is idempotent: the TTS worker is already running and the
+			// listener is registered only once.
 			SoundEngine_Init();
 		}
 	}
@@ -1864,15 +1948,16 @@ void Hook_HUD_Init(void)
 	if (g_pfnHUD_Init_Original)
 		g_pfnHUD_Init_Original();
 
-	static bool bUserMsgHooksInstalled = false;
-	if (!bUserMsgHooksInstalled && g_pMetaHookAPI)
+	if (g_pMetaHookAPI)
 	{
-		bUserMsgHooksInstalled = true;
 		InstallUserMsgHooks();
 	}
 
 	SoundEngine_Stop();
 	CGameState::Get().Reset();
+	ApplyConfigToRuntime();
+	g_currentViewEntity = 0;
+	g_currentMaxClients = 0;
 	g_lastDamageBits = 0;
 	g_lastDamageTaken = 0;
 	g_lastDamageTime = 0.0;
@@ -1884,6 +1969,56 @@ void Hook_HUD_Init(void)
 	}
 }
 
+static void HookHUD_CalcRefdef(struct ref_params_s* params)
+{
+	if (g_originalCalcRefdef)
+		g_originalCalcRefdef(params);
+	if (!params)
+		return;
+
+	g_currentViewEntity = params->viewentity;
+	g_currentMaxClients = params->maxclients;
+}
+
+static void UpdateContextPlayerName()
+{
+	if (!gEngfuncs.pfnGetPlayerInfo)
+		return;
+
+	const char* name = nullptr;
+	const int maxClients = (gEngfuncs.GetMaxClients ? gEngfuncs.GetMaxClients() : 0);
+	if (maxClients <= 0)
+	{
+		// Outside an active session player info is unsafe to query.
+		g_currentViewEntity = 0;
+		g_currentMaxClients = 0;
+		return;
+	}
+
+	if (g_currentViewEntity > 0 && g_currentViewEntity <= maxClients)
+	{
+		hud_player_info_t viewedInfo = {};
+		gEngfuncs.pfnGetPlayerInfo(g_currentViewEntity, &viewedInfo);
+		if (viewedInfo.name && viewedInfo.name[0])
+			name = viewedInfo.name;
+	}
+
+	if (!name)
+	{
+		cl_entity_t* localPlayer = gEngfuncs.GetLocalPlayer ? gEngfuncs.GetLocalPlayer() : nullptr;
+		if (localPlayer && localPlayer->player != 0 && localPlayer->index > 0 && localPlayer->index <= maxClients)
+		{
+			hud_player_info_t localInfo = {};
+			gEngfuncs.pfnGetPlayerInfo(localPlayer->index, &localInfo);
+			if (localInfo.name && localInfo.name[0])
+				name = localInfo.name;
+		}
+	}
+
+	if (name)
+		CGameState::Get().SetPlayerName(name);
+}
+
 void HookHUD_Frame(double time)
 {
 	ProcessPendingModuleNotifications();
@@ -1891,6 +2026,13 @@ void HookHUD_Frame(double time)
 	if (g_originalHudFrame)
 		g_originalHudFrame(time);
 
+	const char* levelName = gEngfuncs.pfnGetLevelName ? gEngfuncs.pfnGetLevelName() : nullptr;
+	if (levelName && *levelName && CGameState::Get().GetMapName() != levelName)
+		CGameState::Get().OnMapChange(levelName);
+
+	UpdateContextPlayerName();
+
+	SoundEngine_ProcessPending();
 	SoundEngine_OnHudFrame(time);
 }
 
@@ -2391,6 +2533,14 @@ static void SP_Dump_f()
 	SoundEngine_DumpReport();
 }
 
+static void SP_Tokens_f()
+{
+	static const char kSample[] =
+		"%hp% %armor% %dmg% %dmgtype% %deaths% %kills% %killer% %victim% %map% %name%";
+	SafeConPrintf("[Soundpad] raw:       %s\n", kSample);
+	SafeConPrintf("[Soundpad] formatted: %s\n", CGameState::Get().FormatTokens(kSample).c_str());
+}
+
 static void SP_Add_f()
 {
 	const int argc = gEngfuncs.Cmd_Argc ? gEngfuncs.Cmd_Argc() : 0;
@@ -2447,6 +2597,7 @@ static void SP_SaveLocal_f()
 static void SP_Reload_f()
 {
 	CSoundpadConfig::Get().Reload();
+	ApplyConfigToRuntime();
 	if (g_hSoundpadFrame.Get())
 	{
 		g_hSoundpadFrame->RefreshCategories();
@@ -2545,7 +2696,7 @@ static void SP_AimTTS_f()
 
 	float vol = sp_tts_volume ? sp_tts_volume->value : 1.0f;
 	float pitch = sp_tts_pitch ? sp_tts_pitch->value : 1.0f;
-	bool jitter = (!sp_tts_jitter || sp_tts_jitter->value > 0.0f);
+	bool jitter = (sp_tts_jitter && sp_tts_jitter->value > 0.0f);
 	bool whisper = (sp_tts_whisper && sp_tts_whisper->value > 0.0f);
 	bool randStyle = (sp_tts_random_style && sp_tts_random_style->value > 0.0f) || CSoundpadConfig::Get().GetTtsRandomStyle();
 	char aimPhrase[128] = {};
@@ -2564,7 +2715,7 @@ static void SP_SpeakTTS_f()
 
 	float vol = sp_tts_volume ? sp_tts_volume->value : 1.0f;
 	float pitch = sp_tts_pitch ? sp_tts_pitch->value : 1.0f;
-	bool jitter = (!sp_tts_jitter || sp_tts_jitter->value > 0.0f);
+	bool jitter = (sp_tts_jitter && sp_tts_jitter->value > 0.0f);
 	bool whisper = (sp_tts_whisper && sp_tts_whisper->value > 0.0f);
 
 	// Check if trailing arguments are numeric volume / pitch overrides
@@ -2981,8 +3132,10 @@ void DllLoadNotification(mh_load_dll_notification_context_t* ctx)
 	{
 		if (isVoiceExtension)
 		{
-			// Never call into a module that is detaching.
-			SoundEngine_OnVoiceExtensionUnloaded();
+			// Do not touch plugin mutexes or the detaching module here; drop the
+			// cached vtable and let the game thread clear the queues.
+			VoiceExtension_Forget();
+			g_pendingVoiceUnloaded.store(true);
 			g_pendingVoiceReload.store(false);
 		}
 		else if (isVGUI2Extension)
@@ -3104,7 +3257,7 @@ void IPluginsV4::LoadClient(cl_exportfuncs_t* pExportFunc)
 			sp_sapi_voice = gEngfuncs.pfnRegisterVariable("sp_sapi_voice", "", 0);
 			sp_tts_volume = gEngfuncs.pfnRegisterVariable("sp_tts_volume", "1.0", 0);
 			sp_tts_pitch = gEngfuncs.pfnRegisterVariable("sp_tts_pitch", "1.0", 0);
-			sp_tts_jitter = gEngfuncs.pfnRegisterVariable("sp_tts_jitter", "1", 0);
+			sp_tts_jitter = gEngfuncs.pfnRegisterVariable("sp_tts_jitter", "0", 0);
 			sp_tts_whisper = gEngfuncs.pfnRegisterVariable("sp_tts_whisper", "0", 0);
 			sp_tts_autosay = gEngfuncs.pfnRegisterVariable("sp_tts_autosay", "0", 0);
 			sp_tts_random_style = gEngfuncs.pfnRegisterVariable("sp_tts_random_style", "0", 0);
@@ -3147,6 +3300,7 @@ void IPluginsV4::LoadClient(cl_exportfuncs_t* pExportFunc)
 			gEngfuncs.pfnAddCommand("spprev", SP_PrevLocal_f);
 			gEngfuncs.pfnAddCommand("sp_prev", SP_Prev_f);
 			gEngfuncs.pfnAddCommand("sp_dump", SP_Dump_f);
+			gEngfuncs.pfnAddCommand("sp_tokens", SP_Tokens_f);
 			gEngfuncs.pfnAddCommand("sp_add", SP_Add_f);
 			gEngfuncs.pfnAddCommand("sp_addfolder", SP_AddFolder_f);
 			gEngfuncs.pfnAddCommand("spsave", SP_SaveLocal_f);
@@ -3186,6 +3340,12 @@ void IPluginsV4::LoadClient(cl_exportfuncs_t* pExportFunc)
 		pExportFunc->HUD_Frame = HookHUD_Frame;
 	}
 
+	if (pExportFunc->V_CalcRefdef && pExportFunc->V_CalcRefdef != HookHUD_CalcRefdef)
+	{
+		g_originalCalcRefdef = pExportFunc->V_CalcRefdef;
+		pExportFunc->V_CalcRefdef = HookHUD_CalcRefdef;
+	}
+
 	// Hook HUD_GetStudioModelInterface to capture g_engineStudio for player SteamIDs
 	if (pExportFunc->HUD_GetStudioModelInterface && pExportFunc->HUD_GetStudioModelInterface != Hook_HUD_GetStudioModelInterface)
 	{
@@ -3204,7 +3364,7 @@ void IPluginsV4::ExitGame(int iResult)
 
 const char* IPluginsV4::GetVersion(void)
 {
-	return "0.0.1-dev";
+	return "0.0.2-dev";
 }
 
 EXPOSE_SINGLE_INTERFACE(IPluginsV4, IPluginsV4, METAHOOK_PLUGIN_API_VERSION_V4);

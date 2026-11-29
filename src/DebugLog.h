@@ -14,11 +14,15 @@
 #include <cvardef.h>
 
 extern cvar_t* sp_debug;
+inline thread_local bool g_soundpadBackgroundThread = false;
 
 // One-line synchronous diagnostic logger for DebugView / kernel monitor.
 // Outputs immediately via OutputDebugStringA with tag, thread ID, and newline formatting only if debug is enabled.
 inline void DebuLogImpl(const char* tag, const char* fmt, ...)
 {
+	if (g_soundpadBackgroundThread)
+		return;
+
 	// Zero CPU overhead when debug is disabled (default)
 	if (!sp_debug || sp_debug->value <= 0.0f)
 		return;

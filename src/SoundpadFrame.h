@@ -49,6 +49,13 @@ public:
 #else
 	void RefreshPlayersList() {}
 #endif
+	bool MoveCategoryNodeByDrop(const std::string& sourcePath, const std::string& targetParentPath);
+	// Re-reads persisted TTS settings into the still-open controls.
+	void SyncTtsControls();
+	// Writes a pending debounced settings change immediately.
+	void FlushSettings();
+	// Marks persisted settings dirty; FlushSettings runs on a short delay.
+	void MarkSettingsDirty();
 
 	static bool AddSoundFile(const std::string& rawPath, const std::string& targetCategory, int insertIndex = -1);
 	static int AddSoundFolder(const std::string& rawPath, const std::string& targetCategory);
@@ -92,8 +99,11 @@ private:
 	void OnAddFolder();
 	void OnDeleteSound();
 	void OnAddCategory();
+	void OnDeleteCategory();
 	void OnMoveToCategory();
 	void MoveSelectedSoundsToCategory(const std::string& targetCategory);
+	// Shows a short-lived status line without letting OnThink overwrite it.
+	void ShowStatus(const char* text, double seconds = 2.0);
 
 	// Top Header: Master Volume & Mute
 	vgui::CheckButton* m_pCheckMute = nullptr;
@@ -113,6 +123,8 @@ private:
 	vgui::Label* m_pCatHeader = nullptr;
 	vgui::TreeView* m_pCatTree = nullptr;
 	vgui::Button* m_pBtnAddCat = nullptr;
+	vgui::Button* m_pBtnDeleteCat = nullptr;
+	std::string m_addCategoryParent;
 
 	// Right: Sound List & Filter
 	vgui::Label* m_pSoundHeader = nullptr;
@@ -139,6 +151,10 @@ private:
 	vgui::CheckButton* m_pCheckDblClickPreview = nullptr;
 	vgui::CheckButton* m_pCheckAutoHide = nullptr;
 	vgui::Label* m_pStatusLabel = nullptr;
+	std::string m_statusOverride;
+	double m_statusOverrideUntil = 0.0;
+	bool m_settingsDirty = false;
+	double m_settingsSaveAt = 0.0;
 
 	// === TAB 2: Reactions & Triggers ===
 	vgui::Button* m_pBtnAddReaction = nullptr;
@@ -183,11 +199,12 @@ private:
 	vgui::Slider* m_pTtsVolSlider = nullptr;
 	vgui::Label* m_pTtsPitchLabel = nullptr;
 	vgui::Slider* m_pTtsPitchSlider = nullptr;
-	vgui::CheckButton* m_pCheckTtsRepoJitter = nullptr;
+	vgui::CheckButton* m_pCheckTtsPitchJitter = nullptr;
 	vgui::CheckButton* m_pCheckTtsWhisper = nullptr;
 	vgui::CheckButton* m_pCheckTtsAutoSay = nullptr;
 	vgui::CheckButton* m_pCheckTtsRandomStyle = nullptr;
 	vgui::Label* m_pTtsHintLabel = nullptr;
+	vgui::Label* m_pTtsTokenNote = nullptr;
 
 #ifdef SOUNDPAD_ENABLE_STEAMID_BAN_LIST
 	// === TAB 5: Server Players & Blacklist (Bans) ===

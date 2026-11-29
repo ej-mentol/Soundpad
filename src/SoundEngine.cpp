@@ -23,6 +23,8 @@
 #include <filesystem>
 #include <mutex>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <unordered_map>
 #include <atomic>
 #include <cstring>
@@ -36,6 +38,7 @@ namespace
 
 	std::mutex s_statusMutex;
 	std::string s_activeTrackName;
+	std::atomic<uint32_t> s_activeCoreTrackId{ 0 };
 
 	struct MonitorAudio
 	{
@@ -46,6 +49,49 @@ namespace
 		float pitch = 1.0f;
 	};
 
+	struct TtsRequest
+	{
+		std::string text;
+		std::string engine;
+		std::string voice;
+		float volume = 1.0f;
+		float pitch = 1.0f;
+		bool pitchJitter = false;
+		bool whisper = false;
+		bool localOnly = false;
+		bool priorityInterleave = true;
+		bool randomStyle = false;
+		bool enqueue = true;
+		uint64_t generation = 0;
+	};
+
+	struct PendingTtsAudio
+	{
+		std::vector<int16_t> pcm;
+		int sampleRate = 11025;
+		SoundPlayParams params;
+		std::string sourceTag;
+		uint64_t generation = 0;
+	};
+
+	struct PendingMonitorAudio
+	{
+		MonitorAudio audio;
+		uint64_t generation = 0;
+	};
+
+	static std::mutex s_ttsMutex;
+	static std::condition_variable s_ttsCondition;
+	static std::deque<TtsRequest> s_ttsRequests;
+	static std::deque<PendingTtsAudio> s_pendingTtsAudio;
+	static std::deque<std::string> s_pendingConsoleLogs;
+	static bool s_ttsWorkerStopping = false;
+	static bool s_ttsWorkerRunning = false;
+	static std::thread s_ttsWorker;
+	static std::mutex s_pendingMonitorMutex;
+	static std::deque<PendingMonitorAudio> s_pendingMonitorAudio;
+	static std::atomic<uint64_t> s_audioGeneration{ 1 };
+
 	static std::mutex s_monitorMutex;
 	static std::unordered_map<uint32_t, MonitorAudio> s_monitorTracks;
 	static std::unordered_map<uint32_t, uint32_t> s_coreToCallerTrackId;
@@ -54,6 +100,124 @@ namespace
 	static bool s_listenerRegistered = false;
 
 	void PlayWavFromMemory(const std::vector<int16_t>& pcm, int sampleRate, float volume, float pitch);
+	void TtsWorkerMain();
+	void StartTtsWorker();
+	void StopTtsWorker();
+
+	void TtsWorkerMain()
+	{
+		g_soundpadBackgroundThread = true;
+		for (;;)
+		{
+			TtsRequest request;
+			{
+				std::unique_lock<std::mutex> lock(s_ttsMutex);
+				s_ttsCondition.wait(lock, [] { return s_ttsWorkerStopping || !s_ttsRequests.empty(); });
+				if (s_ttsWorkerStopping)
+					return;
+				request = std::move(s_ttsRequests.front());
+				s_ttsRequests.pop_front();
+			}
+			if (request.generation != s_audioGeneration.load())
+				continue;
+
+			try
+			{
+				PendingTtsAudio result;
+				result.generation = request.generation;
+				const bool isSapi = _stricmp(request.engine.c_str(), "sapi") == 0 ||
+				                    _stricmp(request.engine.c_str(), "1") == 0 ||
+				                    _stricmp(request.engine.c_str(), "sapi5") == 0 ||
+				                    _strnicmp(request.engine.c_str(), "sapi", 4) == 0;
+
+				if (isSapi)
+				{
+					Sapi::SapiConfig config;
+					// Keep synthesis at unity: SoundPlayParams applies the requested
+					// volume once at playback (the old path applied it twice for SAPI).
+					config.volume = 1.0f;
+					config.rate = (request.pitch - 1.0f) * 10.0f;
+					config.voiceName = request.voice;
+					result.pcm = Sapi::SynthesizeText(request.text, result.sampleRate, config);
+					result.sourceTag = "SapiTTS";
+				}
+
+				if (result.pcm.empty())
+				{
+					Klatter::KlatterConfig config;
+					config.baseF0 = std::clamp(220.0f * request.pitch, 50.0f, 600.0f);
+					config.mode = request.whisper ? Klatter::VoicingMode::Whisper : Klatter::VoicingMode::Natural;
+					config.pitchJitter = request.pitchJitter;
+					config.randomStyleAtStart = request.randomStyle;
+
+					Klatter::KlatterEngine engine;
+					result.pcm = engine.SynthesizeText(request.text.c_str(), config);
+					result.sampleRate = 11025;
+					result.sourceTag = "KlatterTTS";
+				}
+
+				if (result.pcm.empty() || request.generation != s_audioGeneration.load())
+					continue;
+
+				result.params.volume = request.volume;
+				result.params.pitch = 1.0f;
+				result.params.priorityCutIn = request.priorityInterleave;
+				result.params.isTTS = true;
+				result.params.enqueue = request.enqueue;
+				result.params.localPreviewOnly = request.localOnly;
+
+				{
+					std::lock_guard<std::mutex> lock(s_ttsMutex);
+					if (!s_ttsWorkerStopping && request.generation == s_audioGeneration.load())
+					{
+						if (s_pendingTtsAudio.size() >= 32)
+							s_pendingTtsAudio.pop_front();
+						s_pendingTtsAudio.push_back(std::move(result));
+					}
+				}
+			}
+			catch (...)
+			{
+				OutputDebugStringA("[Soundpad] TTS worker failed to synthesize a queued request.\n");
+			}
+		}
+	}
+
+	void StartTtsWorker()
+	{
+		std::lock_guard<std::mutex> lock(s_ttsMutex);
+		if (s_ttsWorkerRunning)
+			return;
+
+		s_ttsWorkerStopping = false;
+		try
+		{
+			s_ttsWorker = std::thread(TtsWorkerMain);
+			s_ttsWorkerRunning = true;
+		}
+		catch (...)
+		{
+			s_ttsWorkerRunning = false;
+		}
+	}
+
+	void StopTtsWorker()
+	{
+		{
+			std::lock_guard<std::mutex> lock(s_ttsMutex);
+			s_ttsWorkerStopping = true;
+			s_ttsWorkerRunning = false;
+			s_ttsRequests.clear();
+			s_pendingTtsAudio.clear();
+		}
+		s_ttsCondition.notify_all();
+		if (s_ttsWorker.joinable())
+			s_ttsWorker.join();
+		{
+			std::lock_guard<std::mutex> lock(s_ttsMutex);
+			s_ttsWorkerStopping = false;
+		}
+	}
 
 	class CSoundpadVoiceListener : public IVoiceEventListener
 	{
@@ -65,6 +229,7 @@ namespace
 				std::lock_guard<std::mutex> lock(s_statusMutex);
 				s_activeTrackName = name ? name : "";
 			}
+			s_activeCoreTrackId.store(trackId);
 
 			MonitorAudio mon;
 			bool hasMonitor = false;
@@ -88,17 +253,10 @@ namespace
 
 			if (hasMonitor)
 			{
-				// Offload local monitor playback to a background thread to prevent stalling Voice_Send / game frame
-				std::thread([monAudio = std::move(mon)]() {
-					if (!monAudio.pcm.empty() && monAudio.sampleRate > 0)
-					{
-						PlayWavFromMemory(monAudio.pcm, monAudio.sampleRate, monAudio.volume, monAudio.pitch);
-					}
-					else if (!monAudio.filePath.empty())
-					{
-						SoundEngine_PreviewLocal(monAudio.filePath.c_str(), monAudio.volume, monAudio.pitch, true);
-					}
-				}).detach();
+				std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
+				if (s_pendingMonitorAudio.size() >= 16)
+					s_pendingMonitorAudio.pop_front();
+				s_pendingMonitorAudio.push_back({ std::move(mon), s_audioGeneration.load() });
 			}
 		}
 
@@ -112,6 +270,8 @@ namespace
 				else if (!name)
 					s_activeTrackName.clear();
 			}
+			if (s_activeCoreTrackId.load() == trackId)
+				s_activeCoreTrackId.store(0);
 			{
 				std::lock_guard<std::mutex> lock(s_monitorMutex);
 				s_monitorTracks.erase(trackId);
@@ -136,7 +296,10 @@ namespace
 			SP_DEBUG_LOG("[Soundpad] OnStateChanged: newState=%d\n", static_cast<int>(newState));
 			std::lock_guard<std::mutex> lock(s_statusMutex);
 			if (newState == VoicePlaybackState::IDLE)
+			{
 				s_activeTrackName.clear();
+				s_activeCoreTrackId.store(0);
+			}
 		}
 	};
 
@@ -680,7 +843,10 @@ namespace
 					for (uint16_t ch = 0; ch < numChannels; ++ch)
 					{
 						size_t sIdx = (f * numChannels + ch) * 3;
-						int32_t v = (pcmData[sIdx] << 8) | (pcmData[sIdx + 1] << 16) | (pcmData[sIdx + 2] << 24);
+						int32_t v = static_cast<int32_t>(
+						(static_cast<uint32_t>(pcmData[sIdx]) << 8) |
+						(static_cast<uint32_t>(pcmData[sIdx + 1]) << 16) |
+						(static_cast<uint32_t>(pcmData[sIdx + 2]) << 24));
 						sum += (v >> 16);
 					}
 					outPcm[f] = static_cast<int16_t>(sum / numChannels);
@@ -731,8 +897,11 @@ namespace
 		return true;
 	}
 
-	float ReadWavDuration(const char* path)
+	static float ReadWavDurationFull(const char* path)
 	{
+		if (!path || !*path)
+			return 0.0f;
+
 		std::vector<uint8_t> bytes;
 		if (!ReadSoundFileBytes(path, bytes) || bytes.size() < 44)
 			return 0.0f;
@@ -780,6 +949,85 @@ namespace
 		}
 
 		return 0.0f;
+	}
+
+	// Reads only the RIFF chunk headers. Falls back to a full read when the
+	// path is only available through the game filesystem or the header is odd.
+	float ReadWavDuration(const char* path)
+	{
+		if (!path || !*path)
+			return 0.0f;
+
+		const std::string resolved = ResolveSoundFilePath(path);
+		if (!resolved.empty())
+		{
+			const std::filesystem::path resolvedPath(resolved);
+			if (_stricmp(resolvedPath.extension().string().c_str(), ".wav") == 0)
+			{
+				std::ifstream file(resolved, std::ios::binary);
+				char header[12] = {};
+				if (file.is_open() &&
+					file.read(header, sizeof(header)) &&
+					std::memcmp(header, "RIFF", 4) == 0 &&
+					std::memcmp(header + 8, "WAVE", 4) == 0)
+				{
+					uint32_t sampleRate = 0;
+					uint16_t numChannels = 0;
+					uint16_t bitsPerSample = 0;
+					uint32_t bytesPerSec = 0;
+
+					for (;;)
+					{
+						char chunkId[4] = {};
+						uint32_t chunkSize = 0;
+						if (!file.read(chunkId, 4) || !file.read(reinterpret_cast<char*>(&chunkSize), 4))
+							break;
+
+						const std::streamoff padding = chunkSize & 1;
+						if (std::memcmp(chunkId, "fmt ", 4) == 0 && chunkSize >= 16)
+						{
+							uint8_t fmt[16] = {};
+							if (!file.read(reinterpret_cast<char*>(fmt), sizeof(fmt)))
+								break;
+							std::memcpy(&numChannels, fmt + 2, 2);
+							std::memcpy(&sampleRate, fmt + 4, 4);
+							std::memcpy(&bitsPerSample, fmt + 14, 2);
+							bytesPerSec = sampleRate * numChannels * (bitsPerSample / 8);
+							file.seekg(static_cast<std::streamoff>(chunkSize - 16) + padding, std::ios::cur);
+						}
+						else if (std::memcmp(chunkId, "data", 4) == 0)
+						{
+							if (bytesPerSec == 0)
+								break;
+							const std::streamoff dataStart = file.tellg();
+							std::error_code ec;
+							const uint64_t fileSize = std::filesystem::file_size(resolvedPath, ec);
+							if (ec || dataStart < 0)
+								break;
+							const uint64_t available = (fileSize > static_cast<uint64_t>(dataStart))
+								? fileSize - static_cast<uint64_t>(dataStart) : 0;
+							const uint64_t dataBytes = (std::min)(
+								static_cast<uint64_t>(chunkSize), available);
+							return static_cast<float>(dataBytes) / static_cast<float>(bytesPerSec);
+						}
+						else
+						{
+							file.seekg(static_cast<std::streamoff>(chunkSize) + padding, std::ios::cur);
+						}
+
+						if (!file)
+							break;
+					}
+				}
+			}
+			else
+			{
+				// A resolved MP3/OGG has no RIFF header; do not read it whole.
+				return 0.0f;
+			}
+		}
+
+		return ReadWavDurationFull(path);
 	}
 
 	bool ReadPcmWav(const char* path, std::vector<int16_t>& outPcm, int& outSampleRate)
@@ -951,6 +1199,8 @@ static bool IsVoiceReady()
 
 void SoundEngine_Init()
 {
+	StartTtsWorker();
+
 	if (s_listenerRegistered)
 	{
 		DebuLog("SoundEngine_Init: listener already registered, skipping duplicate init");
@@ -1018,12 +1268,27 @@ void SoundEngine_Shutdown()
 
 	s_listenerRegistered = false;
 	s_soundpadClientId = 0;
+	StopTtsWorker();
+	{
+		std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
+		s_pendingMonitorAudio.clear();
+	}
 	VoiceExtension_Shutdown();
 }
 
 void SoundEngine_OnVoiceExtensionUnloaded()
 {
 	DebuLog("SoundEngine_OnVoiceExtensionUnloaded: detaching without calling into the unloading module");
+	s_audioGeneration.fetch_add(1);
+	s_activeCoreTrackId.store(0);
+	{
+		std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
+		s_pendingMonitorAudio.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(s_ttsMutex);
+		s_pendingTtsAudio.clear();
+	}
 	{
 		std::lock_guard<std::mutex> lock(s_monitorMutex);
 		s_monitorTracks.clear();
@@ -1129,8 +1394,8 @@ bool SoundEngine_PlayEx(const char* relativePath, const SoundPlayParams& params)
 
 		std::lock_guard<std::mutex> lock(s_monitorMutex);
 		MonitorAudio mon;
-		// Do not read file synchronously on game thread! Only store path and parameters.
-		// Local playback is offloaded to the worker thread upon OnTrackStarted.
+		// Store only the path here; ProcessPending decodes and plays it on the
+		// game thread so nothing touches the engine from the listener callback.
 		mon.filePath = relativePath;
 		mon.volume = params.volume;
 		mon.pitch = params.pitch;
@@ -1353,103 +1618,67 @@ bool SoundEngine_PlayPCM(const int16_t* pcm, size_t numSamples, int sampleRate, 
 	return (queuedId != 0);
 }
 
-bool SoundEngine_SpeakTTS(const char* text, float volume, float pitch, bool repoRandomPitch, bool whisper, bool localOnly, bool priorityInterleave, bool randomStyle, bool enqueue)
+bool SoundEngine_EnqueueSilence(float seconds)
+{
+	if (seconds <= 0.0f || g_isMuted)
+		return false;
+
+	constexpr int kRate = 11025;
+	const float capped = (std::min)(seconds, 5.0f);
+	const size_t sampleCount = static_cast<size_t>(capped * static_cast<float>(kRate));
+	if (sampleCount == 0)
+		return false;
+
+	std::vector<int16_t> silence(sampleCount, 0);
+	VoicePlayParams vp;
+	vp.volume = 1.0f;
+
+	if (IVoiceExtension3* pVoice3 = VoiceExtension3())
+	{
+		if (s_soundpadClientId != 0)
+			return pVoice3->EnqueuePcmEx(s_soundpadClientId, silence.data(), silence.size(), kRate, vp) != 0;
+	}
+
+	if (IVoiceExtension* pVoice = VoiceExtension())
+		return pVoice->EnqueuePcm(silence.data(), silence.size(), kRate, vp) != 0;
+
+	return false;
+}
+
+bool SoundEngine_SpeakTTS(const char* text, float volume, float pitch, bool pitchJitter, bool whisper, bool localOnly, bool priorityInterleave, bool randomStyle, bool enqueue)
 {
 	if (!text || !*text || g_isMuted)
 		return false;
 
-	// Limit text length to avoid memory inflation from chat commands
-	std::string textStr = text;
-	if (textStr.size() > 500)
-		textStr.resize(500);
+	TtsRequest request;
+	request.text = text;
+	if (request.text.size() > 500)
+		request.text.resize(500);
+	if (sp_tts_engine && sp_tts_engine->string && sp_tts_engine->string[0])
+		request.engine = sp_tts_engine->string;
+	else
+		request.engine = CSoundpadConfig::Get().GetTtsEngine();
+	if (sp_sapi_voice && sp_sapi_voice->string && sp_sapi_voice->string[0])
+		request.voice = sp_sapi_voice->string;
+	else
+		request.voice = CSoundpadConfig::Get().GetSapiVoice();
+	request.volume = volume;
+	request.pitch = pitch;
+	request.pitchJitter = pitchJitter;
+	request.whisper = whisper;
+	request.localOnly = localOnly;
+	request.priorityInterleave = priorityInterleave;
+	request.randomStyle = randomStyle;
+	request.enqueue = enqueue;
+	request.generation = s_audioGeneration.load();
 
-	// Offload speech synthesis to worker thread so the game thread / chat hook never freezes
-	std::thread([textStr = std::move(textStr), volume, pitch, repoRandomPitch, whisper, localOnly, priorityInterleave, randomStyle, enqueue]() {
-		const char* engineName = "klatter";
-		if (sp_tts_engine && sp_tts_engine->string && sp_tts_engine->string[0])
-			engineName = sp_tts_engine->string;
-		else
-			engineName = CSoundpadConfig::Get().GetTtsEngine().c_str();
-
-		bool isSapi = (engineName && (_stricmp(engineName, "sapi") == 0 ||
-		                             _stricmp(engineName, "1") == 0 ||
-		                             _stricmp(engineName, "sapi5") == 0 ||
-		                             _strnicmp(engineName, "sapi", 4) == 0));
-
-		std::vector<int16_t> pcm;
-		int sampleRate = 11025;
-		const char* sourceTag = "KlatterTTS";
-
-		if (isSapi)
-		{
-			Sapi::SapiConfig scfg;
-			scfg.volume = volume;
-			scfg.rate = (pitch - 1.0f) * 10.0f;
-			if (sp_sapi_voice && sp_sapi_voice->string && sp_sapi_voice->string[0])
-				scfg.voiceName = sp_sapi_voice->string;
-			else
-				scfg.voiceName = CSoundpadConfig::Get().GetSapiVoice();
-
-			pcm = Sapi::SynthesizeText(textStr, sampleRate, scfg);
-			sourceTag = "SapiTTS";
-
-			if (pcm.empty())
-			{
-				SafeConPrintf("[Soundpad] SAPI TTS failed or produced no audio, falling back to Klatter.\n");
-				DebuLog("SoundEngine_SpeakTTS: SAPI produced 0 samples, fallback to Klatter");
-
-				Klatter::KlatterConfig cfg;
-				cfg.baseF0 = 220.0f * pitch;
-				if (cfg.baseF0 < 50.0f) cfg.baseF0 = 50.0f;
-				if (cfg.baseF0 > 600.0f) cfg.baseF0 = 600.0f;
-				cfg.mode = whisper ? Klatter::VoicingMode::Whisper : Klatter::VoicingMode::Natural;
-				cfg.repoJumpingPitch = repoRandomPitch;
-				cfg.randomStyleAtStart = randomStyle;
-
-				Klatter::KlatterEngine engine;
-				pcm = engine.SynthesizeText(textStr.c_str(), cfg);
-				sampleRate = 11025;
-				sourceTag = "KlatterTTS";
-			}
-		}
-		else
-		{
-			Klatter::KlatterConfig cfg;
-			cfg.baseF0 = 220.0f * pitch;
-			if (cfg.baseF0 < 50.0f) cfg.baseF0 = 50.0f;
-			if (cfg.baseF0 > 600.0f) cfg.baseF0 = 600.0f;
-			cfg.mode = whisper ? Klatter::VoicingMode::Whisper : Klatter::VoicingMode::Natural;
-			cfg.repoJumpingPitch = repoRandomPitch;
-			cfg.randomStyleAtStart = randomStyle;
-
-			Klatter::KlatterEngine engine;
-			pcm = engine.SynthesizeText(textStr.c_str(), cfg);
-			sampleRate = 11025;
-			sourceTag = "KlatterTTS";
-		}
-
-		if (pcm.empty())
-		{
-			SafeConPrintf("[Soundpad] TTS synthesis returned 0 samples.\n");
-			return;
-		}
-
-		if (localOnly)
-		{
-			PlayWavFromMemory(pcm, sampleRate, volume, 1.0f);
-			return;
-		}
-
-		SoundPlayParams sp;
-		sp.volume = volume;
-		sp.pitch = 1.0f;
-		sp.priorityCutIn = priorityInterleave;
-		sp.isTTS = true;
-		sp.enqueue = enqueue;
-
-		SoundEngine_PlayPCM(pcm.data(), pcm.size(), sampleRate, sp, sourceTag);
-	}).detach();
-
+	{
+		std::lock_guard<std::mutex> lock(s_ttsMutex);
+		if (!s_ttsWorkerRunning || s_ttsWorkerStopping || s_ttsRequests.size() >= 32)
+			return false;
+		s_ttsRequests.push_back(std::move(request));
+	}
+	s_ttsCondition.notify_one();
 	return true;
 }
 
@@ -1463,6 +1692,17 @@ float SoundEngine_GetWaveDuration(const char* relativePath)
 
 void SoundEngine_Stop()
 {
+	s_audioGeneration.fetch_add(1);
+	s_activeCoreTrackId.store(0);
+	{
+		std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
+		s_pendingMonitorAudio.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(s_ttsMutex);
+		s_pendingTtsAudio.clear();
+	}
+
 	IVoiceExtension3* pVoice3 = VoiceExtension3();
 	if (pVoice3 && s_soundpadClientId != 0)
 	{
@@ -1487,6 +1727,54 @@ void SoundEngine_Stop()
 		std::lock_guard<std::mutex> lock(s_previewMutex);
 		::PlaySoundA(NULL, NULL, 0);
 	}
+}
+
+void SoundEngine_StopPreview()
+{
+	std::lock_guard<std::mutex> lock(s_previewMutex);
+	::PlaySoundA(NULL, NULL, 0);
+}
+
+bool SoundEngine_StopCurrent()
+{
+	// SayText and TextMsg can deliver the same chat line twice; swallow the
+	// duplicate so one "." never eats the next queued track. The window is
+	// short enough that a deliberate second dot still stops the next track.
+	static std::chrono::steady_clock::time_point s_lastStopRequest{};
+	const auto now = std::chrono::steady_clock::now();
+	if (now - s_lastStopRequest < std::chrono::milliseconds(150))
+		return false;
+	s_lastStopRequest = now;
+
+	IVoiceExtension3* pVoice3 = VoiceExtension3();
+	if (pVoice3 && s_soundpadClientId != 0)
+	{
+		const uint32_t trackId = s_activeCoreTrackId.load();
+		// No known track: do not call StopCurrent(), it would advance the queue
+		// and consume the next sound on every duplicate chat command.
+		if (trackId == 0)
+		{
+			SoundEngine_StopPreview();
+			return false;
+		}
+
+		if (pVoice3->GetTrackOwner(trackId) != s_soundpadClientId)
+			return false;
+
+		// The listener clears the id and publishes the next track itself.
+		return pVoice3->StopTrack(trackId);
+	}
+
+	IVoiceExtension* pVoice = VoiceExtension();
+	if (pVoice && SoundEngine_GetStatus().isPlaying)
+	{
+		pVoice->StopCurrent();
+		return true;
+	}
+
+	// Nothing is being broadcast; a local preview may still be audible.
+	SoundEngine_StopPreview();
+	return false;
 }
 
 bool SoundEngine_StopTrack(uint32_t trackId)
@@ -1586,6 +1874,57 @@ bool SoundEngine_IsConnected()
 		return false;
 
 	return true;
+}
+
+void SoundEngine_ProcessPending()
+{
+	std::deque<PendingMonitorAudio> monitors;
+	{
+		std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
+		monitors.swap(s_pendingMonitorAudio);
+	}
+	for (auto& pending : monitors)
+	{
+		if (pending.generation != s_audioGeneration.load())
+			continue;
+		if (!pending.audio.pcm.empty() && pending.audio.sampleRate > 0)
+			PlayWavFromMemory(pending.audio.pcm, pending.audio.sampleRate, pending.audio.volume, pending.audio.pitch);
+		else if (!pending.audio.filePath.empty())
+			SoundEngine_PreviewLocal(pending.audio.filePath.c_str(), pending.audio.volume, pending.audio.pitch, true);
+	}
+
+	std::deque<PendingTtsAudio> ttsAudio;
+	{
+		std::lock_guard<std::mutex> lock(s_ttsMutex);
+		ttsAudio.swap(s_pendingTtsAudio);
+	}
+	std::deque<std::string> consoleLogs;
+	{
+		std::lock_guard<std::mutex> lock(s_ttsMutex);
+		consoleLogs.swap(s_pendingConsoleLogs);
+	}
+	for (const auto& message : consoleLogs)
+		SafeConPrintf("%s", message.c_str());
+
+	for (auto& pending : ttsAudio)
+	{
+		if (pending.generation != s_audioGeneration.load() || pending.pcm.empty())
+			continue;
+		if (pending.params.localPreviewOnly)
+			PlayWavFromMemory(pending.pcm, pending.sampleRate, pending.params.volume, pending.params.pitch);
+		else
+			SoundEngine_PlayPCM(pending.pcm.data(), pending.pcm.size(), pending.sampleRate, pending.params, pending.sourceTag.c_str());
+	}
+}
+
+void SoundEngine_QueueWorkerLog(const char* message)
+{
+	if (!message || !*message)
+		return;
+	std::lock_guard<std::mutex> lock(s_ttsMutex);
+	if (s_pendingConsoleLogs.size() >= 64)
+		s_pendingConsoleLogs.pop_front();
+	s_pendingConsoleLogs.emplace_back(message);
 }
 
 void SoundEngine_OnHudFrame(double time)

@@ -18,8 +18,8 @@ struct KlatterConfig
 {
 	float baseF0 = 220.0f;       // Base pitch (Hz)
 	float speed = 1.0f;          // Speech rate (1.0 = normal)
-	float jitterHz = 25.0f;      // R.E.P.O. discrete pitch offset per word
-	bool repoJumpingPitch = true;// Enable discrete jumping pitch [Normal, High, Low]
+	float jitterHz = 25.0f;      // Discrete pitch offset applied to a word
+	bool pitchJitter = false;
 	bool randomStyleAtStart = false; // Random style (Regular, Squeak, Whisper) at start of phrase
 	VoicingMode mode = VoicingMode::Natural;
 	int sampleRate = 11025;      // 11025 Hz default
@@ -122,6 +122,9 @@ private:
 	float m_rBypass = 0.0f;
 	float m_sFric = 0.0f;
 	float m_tAsp = 0.0f;
+	float m_periodF0 = 0.0f;
+	int m_periodOq = 30;
+	int m_periodOqExtra = 0;
 	VoicingMode m_voiceSource = VoicingMode::Natural;
 
 	float m_flutterAmount = 10.0f;

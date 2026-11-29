@@ -31,6 +31,8 @@ Four tabs:
 - **Soundpad** — category tree on the left, sound list on the right, transport
   and volume/pitch sliders below. List columns: `#`, `Title`, `Size`, `Hotkey`,
   `Chat Trigger`, `Vol`, `Pitch`, `File Path`, `State`.
+  Click the `Title`, `Hotkey`, `Chat Trigger` or `File Path` header to sort the
+  current view; the stored order in the VDF is left unchanged.
   - `+ File` / `+ Folder` import WAV/MP3/OGG into the active category; imported
     files are copied to `sound/soundpad/<category>/`.
   - Right click: preview, play (cut), queue, set hotkey, set chat trigger, use
@@ -46,6 +48,12 @@ Four tabs:
 - **Text-To-Speech (TTS)** — Klatter (built-in formant synthesis) or Windows
   SAPI5, with volume, pitch, whisper and random style options.
 
+TTS text expands game-state tokens before synthesis: `%hp%`, `%armor%`, `%dmg%`,
+`%dmgtype%`, `%deaths%`, `%kills%`, `%killer%`, `%victim%`, `%map%` and `%name%`.
+The same tokens work in TTS reactions and chat-triggered speech.
+`%name%` currently expands to the local player; the spectated player is not
+resolved yet.
+
 The `State` column shows `PLAYING`, `QUEUED`, `MISSING` or stays empty.
 
 ## Chat triggers
@@ -60,6 +68,10 @@ within 1 second is treated as a duplicate message.
 Triggers are matched against player chat (`SayText` / `TextMsg`). Text printed
 by the server is ignored unless it looks like player chat and `sp_allow_server`
 is non-zero.
+
+A lone `.` (or `.stop`) stops the track that is playing right now. Sounds that
+are already queued keep their place and continue afterwards; repeated dots do
+not silently consume the next tracks.
 
 ## Console commands
 
@@ -82,13 +94,14 @@ is non-zero.
 | `spsave`, `sp_save` | Save the library |
 | `sp_reload` | Reload `soundpad.vdf` |
 | `sp_dump` | Voice backend, transmitting state, mute and master volume |
+| `sp_tokens` | Print the current values of the `%...%` game-state tokens |
 | `sp_trigger <death\|damage\|kill\|chat\|cmd\|teamdeath> [param]` | Fire a reaction manually |
 | `sp_seq_play <name>` | Run a macro |
 | `sp_medic`, `sp_call_medic` | Fire the `Command` reaction named `medic` |
 | `sp_cmd <name>` | Fire `Command` reactions by name |
 | `tts`, `sp_tts`, `sp_speak <text>` | Speak text locally and/or in voice |
 | `sp_aim_tts` | Print the entity under the crosshair |
-| `sp_dot_stop [0\|1]` | Toggle “type `.` to stop playback” |
+| `sp_dot_stop [0\|1]` | Toggle “type `.` to stop the current track” |
 
 ## Console variables
 
@@ -103,7 +116,7 @@ is non-zero.
 | `sp_tts_engine` | `klatter` | `klatter` or `sapi` |
 | `sp_sapi_voice` | empty | SAPI5 voice name |
 | `sp_tts_volume`, `sp_tts_pitch` | `1.0` | TTS level and base pitch |
-| `sp_tts_jitter` | `1` | Random pitch jitter |
+| `sp_tts_jitter` | `0` | Random word pitch jitter |
 | `sp_tts_whisper` | `0` | Whisper synthesis |
 | `sp_tts_autosay` | `0` | Speak chat lines |
 | `sp_tts_random_style` | `0` | Random voice style per phrase |

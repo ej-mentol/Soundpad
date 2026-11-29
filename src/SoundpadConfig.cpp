@@ -5,6 +5,7 @@
 #include <KeyValues.h>
 #include <tier1/utlbuffer.h>
 #include <fstream>
+#include <filesystem>
 #include <random>
 #include <algorithm>
 #include <ctime>
@@ -254,6 +255,12 @@ static bool EnsureKeyValuesSystem()
 
 void CSoundpadConfig::Save(bool verbose)
 {
+	if (m_batching)
+	{
+		m_batchDirty = true;
+		return;
+	}
+
 	if (!EnsureKeyValuesSystem())
 		return;
 
@@ -263,6 +270,13 @@ void CSoundpadConfig::Save(bool verbose)
 	root->SetInt("tts_random_style", m_ttsRandomStyle ? 1 : 0);
 	root->SetString("tts_engine", m_ttsEngine.c_str());
 	root->SetString("sapi_voice", m_sapiVoice.c_str());
+	root->SetFloat("tts_pitch", m_ttsPitch);
+	root->SetFloat("tts_volume", m_ttsVolume);
+	root->SetInt("autohide", m_autoHide ? 1 : 0);
+	root->SetInt("dblclick_preview", m_dblClickPreview ? 1 : 0);
+	root->SetInt("tts_jitter", m_ttsJitter ? 1 : 0);
+	root->SetInt("tts_whisper", m_ttsWhisper ? 1 : 0);
+	root->SetInt("tts_autosay", m_ttsAutoSay ? 1 : 0);
 
 	KeyValues* catsKv = new KeyValues("categories");
 	for (const auto& cat : m_categories)
@@ -365,19 +379,49 @@ void CSoundpadConfig::Save(bool verbose)
 	settingsKv->SetString("tts_engine", m_ttsEngine.c_str());
 	settingsKv->SetString("sapi_voice", m_sapiVoice.c_str());
 	settingsKv->SetFloat("master_volume", m_masterVolume);
+	settingsKv->SetFloat("tts_pitch", m_ttsPitch);
+	settingsKv->SetFloat("tts_volume", m_ttsVolume);
+	settingsKv->SetInt("autohide", m_autoHide ? 1 : 0);
+	settingsKv->SetInt("dblclick_preview", m_dblClickPreview ? 1 : 0);
+	settingsKv->SetInt("tts_jitter", m_ttsJitter ? 1 : 0);
+	settingsKv->SetInt("tts_whisper", m_ttsWhisper ? 1 : 0);
+	settingsKv->SetInt("tts_autosay", m_ttsAutoSay ? 1 : 0);
 	root->AddSubKey(settingsKv);
 
 	bool saved = false;
 
-	// 1. Try IFileSystem with NULL pathID (resolves to mod write path)
+	// 1. Write to a sibling temp file, then replace the real one atomically.
+	// A crash or a reader during the write cannot see a half-serialized VDF.
 	if (g_pFileSystem)
 	{
 		g_pFileSystem->CreateDirHierarchy("soundpad", NULL);
-		saved = root->SaveToFile(g_pFileSystem, m_configFilePath.c_str(), NULL);
-		if (!saved)
+
+		const std::string tempPath = m_configFilePath + ".tmp";
+		if (root->SaveToFile(g_pFileSystem, tempPath.c_str(), NULL))
 		{
-			saved = root->SaveToFile(g_pFileSystem, "svencoop/soundpad.vdf", NULL);
+			char tempLocal[1024] = {};
+			char destinationLocal[1024] = {};
+			if (g_pFileSystem->GetLocalPath(tempPath.c_str(), tempLocal, sizeof(tempLocal)) && tempLocal[0] &&
+				g_pFileSystem->GetLocalPath(m_configFilePath.c_str(), destinationLocal, sizeof(destinationLocal)) && destinationLocal[0])
+			{
+				std::error_code ec;
+				std::filesystem::rename(tempLocal, destinationLocal, ec);
+				if (!ec)
+				{
+					saved = true;
+				}
+				else
+				{
+					std::filesystem::remove(tempLocal, ec);
+				}
+			}
+
+			if (!saved)
+				g_pFileSystem->RemoveFile(tempPath.c_str(), NULL);
 		}
+
+		if (!saved)
+			saved = root->SaveToFile(g_pFileSystem, m_configFilePath.c_str(), NULL);
 	}
 
 	// 2. Fallback to std::ofstream using serialized buffer if filesystem failed
@@ -387,20 +431,18 @@ void CSoundpadConfig::Save(bool verbose)
 		root->RecursiveSaveToFile(buf, 0);
 		if (buf.TellPut() > 0)
 		{
-			const char* candidatePaths[] = {
-				"svencoop/soundpad.vdf",
-				"soundpad.vdf"
-			};
-			for (const char* p : candidatePaths)
+			std::error_code ec;
+			const std::filesystem::path configPath(m_configFilePath);
+			if (!configPath.parent_path().empty())
+				std::filesystem::create_directories(configPath.parent_path(), ec);
+
+			std::ofstream ofs(m_configFilePath, std::ios::binary);
+			if (ofs.is_open())
 			{
-				std::ofstream ofs(p, std::ios::binary);
-				if (ofs.is_open())
-				{
-					ofs.write(reinterpret_cast<const char*>(buf.Base()), buf.TellPut());
-					ofs.close();
-					saved = true;
-					break;
-				}
+				ofs.write(reinterpret_cast<const char*>(buf.Base()), buf.TellPut());
+				saved = ofs.good();
+				ofs.close();
+				saved = saved && !ofs.fail();
 			}
 		}
 	}
@@ -417,6 +459,24 @@ void CSoundpadConfig::Save(bool verbose)
 	}
 }
 
+void CSoundpadConfig::BeginBatch()
+{
+	m_batching = true;
+	m_batchDirty = false;
+}
+
+void CSoundpadConfig::EndBatch()
+{
+	if (!m_batching)
+		return;
+	m_batching = false;
+	if (m_batchDirty)
+	{
+		m_batchDirty = false;
+		Save();
+	}
+}
+
 void CSoundpadConfig::Load()
 {
 	if (!EnsureKeyValuesSystem())
@@ -424,22 +484,27 @@ void CSoundpadConfig::Load()
 
 	KeyValuesPtr root(new KeyValues("Soundpad"));
 	bool loaded = false;
+	bool loadedFromLegacy = false;
 
 	// 1. Try loading via g_pFileSystem
 	if (g_pFileSystem)
 	{
-		const char* searchPaths[] = {
-			m_configFilePath.c_str(),
-			"svencoop/soundpad.vdf",
-			"soundpad.vdf"
-		};
-		for (const char* p : searchPaths)
+		loaded = root->LoadFromFile(g_pFileSystem, m_configFilePath.c_str(), NULL) ||
+		         root->LoadFromFile(g_pFileSystem, m_configFilePath.c_str(), "GAME");
+
+		// Older builds could write the library next to the mod root.
+		if (!loaded)
 		{
-			if (root->LoadFromFile(g_pFileSystem, p, NULL) ||
-			    root->LoadFromFile(g_pFileSystem, p, "GAME"))
+			const char* legacyPaths[] = { "svencoop/soundpad.vdf", "soundpad.vdf" };
+			for (const char* legacyPath : legacyPaths)
 			{
-				loaded = true;
-				break;
+				if (root->LoadFromFile(g_pFileSystem, legacyPath, NULL) ||
+				    root->LoadFromFile(g_pFileSystem, legacyPath, "GAME"))
+				{
+					loaded = true;
+					loadedFromLegacy = true;
+					break;
+				}
 			}
 		}
 	}
@@ -447,28 +512,17 @@ void CSoundpadConfig::Load()
 	// 2. Fallback to std::ifstream
 	if (!loaded)
 	{
-		const char* fallbackPaths[] = {
-			"svencoop/soundpad.vdf",
-			"soundpad.vdf"
-		};
-		for (const char* p : fallbackPaths)
+		std::ifstream ifs(m_configFilePath, std::ios::binary | std::ios::ate);
+		if (ifs.is_open())
 		{
-			std::ifstream ifs(p, std::ios::binary | std::ios::ate);
-			if (ifs.is_open())
+			std::streamsize size = ifs.tellg();
+			ifs.seekg(0, std::ios::beg);
+			if (size > 0)
 			{
-				std::streamsize size = ifs.tellg();
-				ifs.seekg(0, std::ios::beg);
-				if (size > 0)
+				std::vector<char> buf(size + 1, 0);
+				if (ifs.read(buf.data(), size))
 				{
-					std::vector<char> buf(size + 1, 0);
-					if (ifs.read(buf.data(), size))
-					{
-						if (root->LoadFromBuffer("soundpad.vdf", buf.data(), g_pFileSystem))
-						{
-							loaded = true;
-							break;
-						}
-					}
+					loaded = root->LoadFromBuffer("soundpad.vdf", buf.data(), g_pFileSystem);
 				}
 			}
 		}
@@ -486,6 +540,13 @@ void CSoundpadConfig::Load()
 	m_ttsRandomStyle = (root->GetInt("tts_random_style", 0) != 0);
 	m_ttsEngine = root->GetString("tts_engine", "klatter");
 	m_sapiVoice = root->GetString("sapi_voice", "");
+	m_ttsPitch = root->GetFloat("tts_pitch", 1.0f);
+	m_ttsVolume = root->GetFloat("tts_volume", 1.0f);
+	m_autoHide = (root->GetInt("autohide", 1) != 0);
+	m_dblClickPreview = (root->GetInt("dblclick_preview", 1) != 0);
+	m_ttsJitter = (root->GetInt("tts_jitter", 0) != 0);
+	m_ttsWhisper = (root->GetInt("tts_whisper", 0) != 0);
+	m_ttsAutoSay = (root->GetInt("tts_autosay", 0) != 0);
 
 	m_categories.clear();
 	KeyValues* catsKv = root->FindKey("categories");
@@ -545,7 +606,7 @@ void CSoundpadConfig::Load()
 					step.soundPath = sk->GetString("sound", "");
 					step.startSec = sk->GetFloat("start", 0.0f);
 					step.endSec = sk->GetFloat("end", 0.0f);
-					step.repeats = (std::max)(1, sk->GetInt("repeats", 1));
+					step.repeats = (std::max)(1, (std::min)(sk->GetInt("repeats", 1), 64));
 					step.pauseAfterSec = sk->GetFloat("pause", 0.0f);
 					step.volume = sk->GetFloat("volume", 1.0f);
 					step.pitch = sk->GetFloat("pitch", 1.0f);
@@ -571,6 +632,13 @@ void CSoundpadConfig::Load()
 		m_ttsEngine = settingsKv->GetString("tts_engine", m_ttsEngine.c_str());
 		m_sapiVoice = settingsKv->GetString("sapi_voice", m_sapiVoice.c_str());
 		m_masterVolume = settingsKv->GetFloat("master_volume", 1.0f);
+		m_ttsPitch = settingsKv->GetFloat("tts_pitch", m_ttsPitch);
+		m_ttsVolume = settingsKv->GetFloat("tts_volume", m_ttsVolume);
+		m_autoHide = (settingsKv->GetInt("autohide", m_autoHide ? 1 : 0) != 0);
+		m_dblClickPreview = (settingsKv->GetInt("dblclick_preview", m_dblClickPreview ? 1 : 0) != 0);
+		m_ttsJitter = (settingsKv->GetInt("tts_jitter", m_ttsJitter ? 1 : 0) != 0);
+		m_ttsWhisper = (settingsKv->GetInt("tts_whisper", m_ttsWhisper ? 1 : 0) != 0);
+		m_ttsAutoSay = (settingsKv->GetInt("tts_autosay", m_ttsAutoSay ? 1 : 0) != 0);
 	}
 
 	m_chatAliases.clear();
@@ -714,6 +782,9 @@ void CSoundpadConfig::Load()
 				static_cast<unsigned>(m_bannedPlayers.size()));
 		}
 	}
+
+	if (loadedFromLegacy)
+		Save();
 }
 
 static void CollectAllSounds(const CategoryNode& cat, std::vector<SoundItem>& out)
@@ -724,15 +795,33 @@ static void CollectAllSounds(const CategoryNode& cat, std::vector<SoundItem>& ou
 		CollectAllSounds(sub, out);
 }
 
-static const CategoryNode* FindCategoryNode(const std::vector<CategoryNode>& list, const std::string& name)
+static const CategoryNode* FindCategoryNodeByPath(const std::vector<CategoryNode>& list, const std::string& path)
 {
+	// Legacy configs could store a flat category whose name contains a slash.
+	// Prefer an exact top-level match before interpreting the path.
 	for (const auto& c : list)
 	{
-		if (_stricmp(c.name.c_str(), name.c_str()) == 0)
+		if (_stricmp(c.name.c_str(), path.c_str()) == 0)
 			return &c;
-		const CategoryNode* sub = FindCategoryNode(c.subcategories, name);
-		if (sub)
-			return sub;
+	}
+
+	size_t separator = path.find_first_of("/\\");
+	const std::string part = path.substr(0, separator);
+	for (const auto& c : list)
+	{
+		if (_stricmp(c.name.c_str(), part.c_str()) != 0)
+			continue;
+		if (separator == std::string::npos)
+			return &c;
+		return FindCategoryNodeByPath(c.subcategories, path.substr(separator + 1));
+	}
+	if (separator != std::string::npos)
+		return nullptr;
+	for (const auto& c : list)
+	{
+		const CategoryNode* nested = FindCategoryNodeByPath(c.subcategories, path);
+		if (nested)
+			return nested;
 	}
 	return nullptr;
 }
@@ -747,7 +836,7 @@ std::vector<SoundItem> CSoundpadConfig::GetSoundsForCategory(const std::string& 
 		return res;
 	}
 
-	const CategoryNode* node = FindCategoryNode(m_categories, categoryPath);
+	const CategoryNode* node = FindCategoryNodeByPath(m_categories, categoryPath);
 	if (node)
 		CollectAllSounds(*node, res);
 	return res;
@@ -806,40 +895,58 @@ bool CSoundpadConfig::GetPrevSound(const std::string& categoryPath, const std::s
 	return true;
 }
 
-static CategoryNode* FindCategoryNodeMutable(std::vector<CategoryNode>& list, const std::string& name)
+static CategoryNode* FindCategoryNodeMutableByPath(std::vector<CategoryNode>& list, const std::string& path)
 {
+	// Match a legacy flat name (may contain a slash) before path traversal.
 	for (auto& c : list)
 	{
-		if (_stricmp(c.name.c_str(), name.c_str()) == 0)
+		if (_stricmp(c.name.c_str(), path.c_str()) == 0)
 			return &c;
-		CategoryNode* sub = FindCategoryNodeMutable(c.subcategories, name);
-		if (sub)
-			return sub;
+	}
+
+	size_t separator = path.find_first_of("/\\");
+	const std::string part = path.substr(0, separator);
+	for (auto& c : list)
+	{
+		if (_stricmp(c.name.c_str(), part.c_str()) != 0)
+			continue;
+		if (separator == std::string::npos)
+			return &c;
+		return FindCategoryNodeMutableByPath(c.subcategories, path.substr(separator + 1));
+	}
+	if (separator != std::string::npos)
+		return nullptr;
+	for (auto& c : list)
+	{
+		CategoryNode* nested = FindCategoryNodeMutableByPath(c.subcategories, path);
+		if (nested)
+			return nested;
 	}
 	return nullptr;
 }
 
 bool CSoundpadConfig::AddCategory(const std::string& categoryName, const std::string& parentCategory)
 {
-	if (categoryName.empty())
+	if (categoryName.empty() || categoryName.find_first_of("/\\") != std::string::npos ||
+		_stricmp(categoryName.c_str(), "All") == 0 ||
+		_stricmp(categoryName.c_str(), "All Sounds") == 0)
 		return false;
 
 	if (!parentCategory.empty() && _stricmp(parentCategory.c_str(), "All") != 0)
 	{
-		CategoryNode* parent = FindCategoryNodeMutable(m_categories, parentCategory);
-		if (parent)
+		CategoryNode* parent = FindCategoryNodeMutableByPath(m_categories, parentCategory);
+		if (!parent)
+			return false;
+		for (const auto& sub : parent->subcategories)
 		{
-			for (const auto& sub : parent->subcategories)
-			{
-				if (_stricmp(sub.name.c_str(), categoryName.c_str()) == 0)
-					return false;
-			}
-			CategoryNode newCat;
-			newCat.name = categoryName;
-			parent->subcategories.push_back(std::move(newCat));
-			Save();
-			return true;
+			if (_stricmp(sub.name.c_str(), categoryName.c_str()) == 0)
+				return false;
 		}
+		CategoryNode newCat;
+		newCat.name = categoryName;
+		parent->subcategories.push_back(std::move(newCat));
+		Save();
+		return true;
 	}
 
 	for (const auto& c : m_categories)
@@ -855,15 +962,144 @@ bool CSoundpadConfig::AddCategory(const std::string& categoryName, const std::st
 	return true;
 }
 
+bool CSoundpadConfig::DeleteEmptyCategory(const std::string& categoryPath)
+{
+	if (categoryPath.empty() || _stricmp(categoryPath.c_str(), "All") == 0)
+		return false;
+
+	const size_t separator = categoryPath.find_last_of("/\\");
+	const std::string parentPath = separator == std::string::npos ? "" : categoryPath.substr(0, separator);
+	const std::string categoryName = separator == std::string::npos ? categoryPath : categoryPath.substr(separator + 1);
+	std::vector<CategoryNode>* siblings = &m_categories;
+	if (!parentPath.empty())
+	{
+		CategoryNode* parent = FindCategoryNodeMutableByPath(m_categories, parentPath);
+		if (!parent)
+			return false;
+		siblings = &parent->subcategories;
+	}
+
+	auto item = std::find_if(siblings->begin(), siblings->end(), [&](const CategoryNode& category) {
+		return _stricmp(category.name.c_str(), categoryName.c_str()) == 0;
+	});
+	if (item == siblings->end() || !item->sounds.empty() || !item->subcategories.empty())
+		return false;
+
+	siblings->erase(item);
+	Save();
+	return true;
+}
+
+bool CSoundpadConfig::MoveCategory(const std::string& categoryPath, const std::string& targetParentPath)
+{
+	if (categoryPath.empty() || _stricmp(categoryPath.c_str(), "All") == 0 ||
+		_stricmp(categoryPath.c_str(), targetParentPath.c_str()) == 0)
+		return false;
+
+	const size_t separator = categoryPath.find_last_of("/\\");
+	const std::string sourceParentPath = separator == std::string::npos ? "" : categoryPath.substr(0, separator);
+	const std::string categoryName = separator == std::string::npos ? categoryPath : categoryPath.substr(separator + 1);
+	const bool moveToRoot = targetParentPath.empty() || _stricmp(targetParentPath.c_str(), "All") == 0;
+	if (!moveToRoot && targetParentPath.size() >= categoryPath.size() &&
+		_strnicmp(targetParentPath.c_str(), categoryPath.c_str(), categoryPath.size()) == 0 &&
+		(targetParentPath.size() == categoryPath.size() || targetParentPath[categoryPath.size()] == '/' || targetParentPath[categoryPath.size()] == '\\'))
+		return false;
+
+	std::vector<CategoryNode>* sourceSiblings = &m_categories;
+	if (!sourceParentPath.empty())
+	{
+		CategoryNode* sourceParent = FindCategoryNodeMutableByPath(m_categories, sourceParentPath);
+		if (!sourceParent)
+			return false;
+		sourceSiblings = &sourceParent->subcategories;
+	}
+	auto source = std::find_if(sourceSiblings->begin(), sourceSiblings->end(), [&](const CategoryNode& category) {
+		return _stricmp(category.name.c_str(), categoryName.c_str()) == 0;
+	});
+	if (source == sourceSiblings->end())
+		return false;
+
+	if (!moveToRoot)
+	{
+		CategoryNode* targetParent = FindCategoryNodeMutableByPath(m_categories, targetParentPath);
+		if (!targetParent)
+			return false;
+		for (const auto& sibling : targetParent->subcategories)
+		{
+			if (_stricmp(sibling.name.c_str(), categoryName.c_str()) == 0)
+				return false;
+		}
+	}
+	else
+	{
+		if (sourceParentPath.empty())
+			return false;
+		for (const auto& root : m_categories)
+		{
+			if (_stricmp(root.name.c_str(), categoryName.c_str()) == 0)
+				return false;
+		}
+	}
+
+	const int sourceIndex = static_cast<int>(source - sourceSiblings->begin());
+	CategoryNode moving = std::move(*source);
+
+	const std::string targetParentKey = moveToRoot ? "" : targetParentPath;
+	if (moving.returnIndex < 0 && targetParentKey != sourceParentPath)
+	{
+		moving.returnParent = sourceParentPath;
+		moving.returnIndex = sourceIndex;
+	}
+	const bool restoringPosition = moving.returnIndex >= 0 &&
+		((targetParentKey.empty() && moving.returnParent.empty()) ||
+			_stricmp(targetParentKey.c_str(), moving.returnParent.c_str()) == 0);
+
+	sourceSiblings->erase(source);
+	std::vector<CategoryNode>* targetSiblings = &m_categories;
+	if (!moveToRoot)
+	{
+		CategoryNode* targetParent = FindCategoryNodeMutableByPath(m_categories, targetParentPath);
+		if (!targetParent)
+		{
+			std::vector<CategoryNode>* restoreSiblings = &m_categories;
+			if (!sourceParentPath.empty())
+			{
+				CategoryNode* restoreParent = FindCategoryNodeMutableByPath(m_categories, sourceParentPath);
+				if (!restoreParent)
+					return false;
+				restoreSiblings = &restoreParent->subcategories;
+			}
+			restoreSiblings->push_back(std::move(moving));
+			return false;
+		}
+		targetSiblings = &targetParent->subcategories;
+	}
+	if (restoringPosition)
+	{
+		size_t index = static_cast<size_t>((std::max)(0, moving.returnIndex));
+		if (index > targetSiblings->size())
+			index = targetSiblings->size();
+		moving.returnParent.clear();
+		moving.returnIndex = -1;
+		targetSiblings->insert(targetSiblings->begin() + index, std::move(moving));
+	}
+	else
+	{
+		targetSiblings->push_back(std::move(moving));
+	}
+	Save();
+	return true;
+}
+
 void CSoundpadConfig::AddSoundToCategory(const std::string& categoryPath, const SoundItem& item, int insertIndex)
 {
 	std::string targetCat = (categoryPath.empty() || _stricmp(categoryPath.c_str(), "All") == 0) ? "Custom" : categoryPath;
 
-	CategoryNode* node = FindCategoryNodeMutable(m_categories, targetCat);
+	CategoryNode* node = FindCategoryNodeMutableByPath(m_categories, targetCat);
 	if (!node)
 	{
 		AddCategory(targetCat);
-		node = FindCategoryNodeMutable(m_categories, targetCat);
+		node = FindCategoryNodeMutableByPath(m_categories, targetCat);
 	}
 
 	if (node)
@@ -876,6 +1112,10 @@ void CSoundpadConfig::AddSoundToCategory(const std::string& categoryPath, const 
 				it->volume = item.volume;
 				it->pitch = item.pitch;
 				it->isSequence = item.isSequence;
+				if (it->chatTrigger.empty())
+					it->chatTrigger = item.chatTrigger;
+				if (it->hotkey.empty())
+					it->hotkey = item.hotkey;
 				Save();
 				return;
 			}
@@ -964,7 +1204,7 @@ void CSoundpadConfig::RemoveSoundFromCategory(const std::string& categoryPath, c
 	bool removed = false;
 	if (!categoryPath.empty() && _stricmp(categoryPath.c_str(), "All") != 0)
 	{
-		CategoryNode* node = FindCategoryNodeMutable(m_categories, categoryPath);
+		CategoryNode* node = FindCategoryNodeMutableByPath(m_categories, categoryPath);
 		if (node)
 		{
 			removed = RemoveSoundRecursive(*node, soundPath);
@@ -1029,16 +1269,18 @@ size_t CSoundpadConfig::MoveSoundsToCategory(const std::string& fromCategory, co
 	// reallocate m_categories, so the source pointer must be taken afterwards.
 	const std::string targetName =
 		(_stricmp(toCategory.c_str(), "All") == 0) ? "Custom" : toCategory;
-	CategoryNode* target = FindCategoryNodeMutable(m_categories, targetName);
+	CategoryNode* target = FindCategoryNodeMutableByPath(m_categories, targetName);
 	if (!target)
 	{
+		if (targetName.find_first_of("/\\") != std::string::npos)
+			return 0;
 		CategoryNode newCat;
 		newCat.name = targetName;
 		m_categories.push_back(std::move(newCat));
 		target = &m_categories.back();
 	}
 
-	CategoryNode* source = FindCategoryNodeMutable(m_categories, fromCategory);
+	CategoryNode* source = FindCategoryNodeMutableByPath(m_categories, fromCategory);
 	if (!source || source == target)
 		return 0;
 
@@ -1060,6 +1302,10 @@ size_t CSoundpadConfig::MoveSoundsToCategory(const std::string& fromCategory, co
 				existing.volume = item.volume;
 				existing.pitch = item.pitch;
 				existing.isSequence = item.isSequence;
+				if (existing.chatTrigger.empty())
+					existing.chatTrigger = item.chatTrigger;
+				if (existing.hotkey.empty())
+					existing.hotkey = item.hotkey;
 				updated = true;
 				break;
 			}
@@ -1217,7 +1463,7 @@ static SoundItem* FindSoundByPathRecursive(std::vector<CategoryNode>& cats, cons
 	{
 		for (auto& s : cat.sounds)
 		{
-			if (_stricmp(s.path.c_str(), path.c_str()) == 0)
+			if (PathsEqual(s.path, path))
 				return &s;
 		}
 		SoundItem* found = FindSoundByPathRecursive(cat.subcategories, path);

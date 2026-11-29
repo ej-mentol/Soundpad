@@ -611,7 +611,7 @@ KlatterEngine::KlatterEngine(int sampleRate)
 void KlatterEngine::ResetState()
 {
 	m_j = 0;
-	m_k = 4;
+	m_k = 0;
 	m_l = 120;
 	m_mGate = 4;
 	m_qVoice = 0.0f;
@@ -621,6 +621,7 @@ void KlatterEngine::ResetState()
 	m_ad = 1.0f;
 	m_abDiff = 0.0f;
 	m_aa = 0.0f;
+	m_preEmphasisPrev = 0.0f;
 	m_continuousFrameIdx = 0;
 
 	m_an.Reset();
@@ -633,7 +634,6 @@ void KlatterEngine::ResetState()
 	m_ai.Reset();
 	m_aj.Reset();
 	m_ao.Reset();
-	m_preEmphasisPrev = 0.0f;
 
 	for (auto& item : m_transIn) item = InterpParam{};
 	for (auto& item : m_transOut) item = InterpParam{};
@@ -680,9 +680,9 @@ void KlatterEngine::ResetPeriod(float f0, int oq, int oqExtra, float flutterSpee
 	float actualF0 = f0 + static_cast<float>(m_f0Flutter);
 	if (actualF0 > 0.0f)
 	{
-		// Glottal pulse generator advances 4 times per output sample (sub < 4).
-		// Accurate period in 4x sub-samples is (4.0f * m_sr) / actualF0.
-		m_k = static_cast<int>(4.0f * m_sr / actualF0);
+		// The glottal source runs four sub-steps per output sample, so one
+		// period of k sub-steps advances the output by k / 4 samples.
+		m_k = static_cast<int>(10.0f * m_sr / actualF0);
 		if (m_k < 8) m_k = 8;
 		m_qVoice = GetGain(m_avVal - 7.0f);
 		m_mGate = m_k;
@@ -691,11 +691,12 @@ void KlatterEngine::ResetPeriod(float f0, int oq, int oqExtra, float flutterSpee
 
 		m_uNoise = GetGain(static_cast<float>(oqExtra)) * 0.1f;
 
-		// Preserve phoneme open quotient articulation; fallback to 30 if negative/unspecified
-		int effectiveOq = (oq > 0) ? oq : 30;
+		// Open quotient: phoneme data carries -30 for most entries, which means
+		// "use the default 30" rather than a negative open phase.
+		const int effectiveOq = (oq > 0) ? oq : 30;
 		m_l = 4 * effectiveOq;
 		if (m_l >= m_k - 1) m_l = m_k - 2;
-		if (m_l < 4) m_l = 4;
+		if (m_l < 40) m_l = 40;
 
 		m_x = 1920000.0f / (static_cast<float>(m_l) * static_cast<float>(m_l));
 		m_w = m_x * static_cast<float>(m_l) * 0.333f;
@@ -704,15 +705,18 @@ void KlatterEngine::ResetPeriod(float f0, int oq, int oqExtra, float flutterSpee
 		m_an.SetResonance(0.0f, aLow, static_cast<float>(m_sr));
 		float numGlot = static_cast<float>(m_l) * 0.00833f;
 		m_an.SetGain(numGlot * numGlot);
+
 	}
 	else
 	{
-		m_k = 110250;
+		// No usable pitch: keep the source closed instead of leaving a DC tail.
+		m_k = 4;
 		m_qVoice = GetGain(m_avVal - 7.0f);
 		m_mGate = m_k;
 		m_uNoise = GetGain(static_cast<float>(oqExtra)) * 0.1f;
 		m_w = 0.0f;
 		m_x = 0.0f;
+		m_y = 0.0f;
 	}
 
 	if (m_k != 4 || m_j == 0)
@@ -724,11 +728,11 @@ void KlatterEngine::ResetPeriod(float f0, int oq, int oqExtra, float flutterSpee
 
 void KlatterEngine::ApplyParams(const float* p)
 {
-	float f0 = p[19];
+	m_periodF0 = p[19];
+	m_periodOq = static_cast<int>(p[7]);
+	m_periodOqExtra = static_cast<int>(p[16]);
 	m_avVal = p[15];
-
-	UpdateFlutter(f0);
-	ResetPeriod(f0, static_cast<int>(p[7]), static_cast<int>(p[16]), 10.0f);
+	UpdateFlutter(m_periodF0);
 
 	m_sFric = GetGain(p[17]) * 0.05f;
 	m_tAsp = GetGain(p[18]) * 0.25f;
@@ -821,11 +825,6 @@ void KlatterEngine::SynthesizeWordUnit(const std::string& wordPh, float wordF0, 
 {
 	if (wordPh.empty())
 		return;
-
-	m_j = 0;
-	m_z = 0.0f;
-	m_aa = 0.0f;
-	m_abDiff = 0.0f;
 
 	struct Triplet
 	{
@@ -956,6 +955,8 @@ void KlatterEngine::SynthesizeWordUnit(const std::string& wordPh, float wordF0, 
 			for (int j = 0; j < 19; ++j)
 				currentP[j] = GetInterpolatedParam(j, targetP[j], f, durFrames);
 
+			// Pitch comes from the word's declination contour. Stress only
+			// lengthens the phoneme today, so it must not retune the voice.
 			currentP[19] = currentDeclF0;
 			ApplyParams(currentP);
 
@@ -989,7 +990,7 @@ void KlatterEngine::SynthesizeWordUnit(const std::string& wordPh, float wordF0, 
 					if (m_j >= m_k)
 					{
 						m_j = 0;
-						ResetPeriod(currentP[19], static_cast<int>(currentP[7]), static_cast<int>(currentP[16]), 10.0f);
+						ResetPeriod(m_periodF0, m_periodOq, m_periodOqExtra, 10.0f);
 					}
 
 					glotPulse = m_an.ProcessResonance(glotPulse);
@@ -1023,20 +1024,20 @@ void KlatterEngine::SynthesizeWordUnit(const std::string& wordPh, float wordF0, 
 				float finalSig = (m_rBypass * excit) - res;
 				float out = m_ao.ProcessResonance(finalSig);
 
-				// Pre-emphasis filter for high-frequency formant/consonant intelligibility
-				float preEmphasisOut = out - 0.65f * m_preEmphasisPrev;
+				// Gentle first-order pre-emphasis: lifts the formant/consonant
+				// range without the harshness of the old 0.65 setting.
+				const float shaped = out - 0.45f * m_preEmphasisPrev;
 				m_preEmphasisPrev = out;
-
-				// Store pure waveform with full floating-point headroom (no premature hard-clipping)
-				outAudio.push_back(preEmphasisOut / 32768.0f);
+				outAudio.push_back(std::clamp(shaped, -32768.0f, 32768.0f) / 32768.0f);
 			}
 
 			m_continuousFrameIdx++;
+			currentDeclF0 -= 0.5f;
+			// Keep a floor: a long word at low pitch must not walk through zero
+			// and leave the source in the "closed" branch for the rest of it.
+			if (currentDeclF0 < wordF0 * 0.8f)
+				currentDeclF0 = wordF0 * 0.8f;
 		}
-
-		currentDeclF0 -= 0.5f * static_cast<float>(durFrames);
-		if (currentDeclF0 < wordF0 * 0.8f)
-			currentDeclF0 = wordF0 * 0.8f;
 
 		prevIdx = currIdx;
 	}
@@ -1046,25 +1047,25 @@ void KlatterEngine::SynthesizeWordUnit(const std::string& wordPh, float wordF0, 
 	outAudio.insert(outAudio.end(), pauseSamples, 0.0f);
 }
 
-static std::vector<int16_t> ConvertFloatToPCMWithLimiter(const std::vector<float>& audioFloat, float targetPeak = 0.85f)
+static std::vector<int16_t> ConvertFloatToPCM(const std::vector<float>& audioFloat)
 {
 	if (audioFloat.empty())
 		return {};
 
-	// Find absolute maximum peak
-	float maxVal = 0.0f;
-	for (float s : audioFloat)
+	// The source is not normalised. Bring the phrase to a consistent peak so
+	// the voice stays at the same level as file playback and SAPI.
+	float peak = 0.0f;
+	for (float sample : audioFloat)
 	{
-		float a = std::abs(s);
-		if (a > maxVal)
-			maxVal = a;
+		const float magnitude = std::fabs(sample);
+		if (magnitude > peak)
+			peak = magnitude;
 	}
 
 	float gain = 1.0f;
-	if (maxVal > 0.0001f)
+	if (peak > 0.0001f)
 	{
-		// Normalize to target peak (capped to prevent boosting pure noise or silence)
-		gain = targetPeak / maxVal;
+		gain = 0.85f / peak;
 		if (gain > 8.0f)
 			gain = 8.0f;
 	}
@@ -1072,19 +1073,7 @@ static std::vector<int16_t> ConvertFloatToPCMWithLimiter(const std::vector<float
 	std::vector<int16_t> pcm(audioFloat.size());
 	for (size_t i = 0; i < audioFloat.size(); ++i)
 	{
-		float val = audioFloat[i] * gain;
-
-		// Soft limiter: gentle hyperbolic tangent saturation above 0.90 to eliminate harsh distortion
-		if (val > 0.90f)
-		{
-			val = 0.90f + 0.10f * std::tanh((val - 0.90f) / 0.10f);
-		}
-		else if (val < -0.90f)
-		{
-			val = -0.90f + 0.10f * std::tanh((val + 0.90f) / 0.10f);
-		}
-
-		float s = val * 32767.0f;
+		float s = audioFloat[i] * gain * 32768.0f;
 		if (s < -32768.0f) s = -32768.0f;
 		if (s > 32767.0f) s = 32767.0f;
 		pcm[i] = static_cast<int16_t>(s);
@@ -1104,7 +1093,7 @@ std::vector<int16_t> KlatterEngine::SynthesizePhonemes(const std::string& phStr,
 	std::vector<float> audioFloat;
 	SynthesizeWordUnit(phStr, config.baseF0, msPerFrame, audioFloat);
 
-	return ConvertFloatToPCMWithLimiter(audioFloat, 0.85f);
+	return ConvertFloatToPCM(audioFloat);
 }
 
 std::vector<int16_t> KlatterEngine::SynthesizeText(const std::string& text, const KlatterConfig& config)
@@ -1177,6 +1166,10 @@ std::vector<int16_t> KlatterEngine::SynthesizeText(const std::string& text, cons
 	m_voiceSource = activeMode;
 	m_baseF0 = baseF0;
 
+	// Gentle sentence-level declination: every word starts a little lower than
+	// the previous one, and a sentence break restores the base pitch.
+	float phraseBaseF0 = baseF0;
+
 	for (size_t wi = 0; wi < words.size(); ++wi)
 	{
 		std::string w = words[wi];
@@ -1190,17 +1183,17 @@ std::vector<int16_t> KlatterEngine::SynthesizeText(const std::string& text, cons
 		if (w.empty())
 			continue;
 
-		float wordF0 = baseF0;
+		float wordF0 = phraseBaseF0;
 
-		if (config.repoJumpingPitch && activeMode != VoicingMode::Whisper)
+		if (config.pitchJitter && activeMode != VoicingMode::Whisper)
 		{
-			// R.E.P.O. discrete pitch states: [-jitter, 0, +jitter]
+			// Three pitch states: [-jitter, 0, +jitter]
 			int r = static_cast<int>(rng() % 3);
 			float offset = 0.0f;
 			if (r == 0) offset = -config.jitterHz;
 			else if (r == 2) offset = config.jitterHz;
 
-			wordF0 = baseF0 + offset;
+			wordF0 = phraseBaseF0 + offset;
 			if (wordF0 < 5.0f) wordF0 = 5.0f;
 		}
 
@@ -1210,7 +1203,7 @@ std::vector<int16_t> KlatterEngine::SynthesizeText(const std::string& text, cons
 			SynthesizeWordUnit(phStr, wordF0, msPerFrame, audioFloat);
 		}
 
-		// Inter-word and punctuation cadence pauses (identical to R.E.P.O. / Unity SpeechSynth)
+		// Inter-word and punctuation cadence pauses.
 		if (wi + 1 < words.size())
 		{
 			float gapSec = 0.040f; // 40ms standard inter-word gap
@@ -1222,9 +1215,14 @@ std::vector<int16_t> KlatterEngine::SynthesizeText(const std::string& text, cons
 			size_t gapSamples = static_cast<size_t>(m_sr * gapSec);
 			audioFloat.insert(audioFloat.end(), gapSamples, 0.0f);
 		}
+
+		if (punct == '.' || punct == '!' || punct == '?')
+			phraseBaseF0 = baseF0;
+		else
+			phraseBaseF0 = (std::max)(baseF0 * 0.82f, phraseBaseF0 * 0.97f);
 	}
 
-	return ConvertFloatToPCMWithLimiter(audioFloat, 0.85f);
+	return ConvertFloatToPCM(audioFloat);
 }
 
 } // namespace Klatter

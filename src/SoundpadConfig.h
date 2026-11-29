@@ -92,6 +92,11 @@ struct CategoryNode
 	std::string name;
 	std::vector<CategoryNode> subcategories;
 	std::vector<SoundItem> sounds;
+
+	// Session-only: remembers where the node was dragged from so an accidental
+	// move to the wrong parent can be undone by dragging it back.
+	std::string returnParent;
+	int returnIndex = -1;
 };
 
 class CSoundpadConfig
@@ -101,6 +106,10 @@ public:
 
 	void Load();
 	void Save(bool verbose = false);
+
+	// Coalesces a bulk import into one VDF write.
+	void BeginBatch();
+	void EndBatch();
 
 	const std::vector<CategoryNode>& GetRootCategories() const { return m_categories; }
 	std::vector<CategoryNode>& GetRootCategories() { return m_categories; }
@@ -119,6 +128,8 @@ public:
 	bool GetPrevSound(const std::string& categoryPath, const std::string& currentPath, SoundItem& outSound) const;
 
 	bool AddCategory(const std::string& categoryName, const std::string& parentCategory = "");
+	bool DeleteEmptyCategory(const std::string& categoryPath);
+	bool MoveCategory(const std::string& categoryPath, const std::string& targetParentPath);
 	void AddSoundToCategory(const std::string& categoryPath, const SoundItem& item, int insertIndex = -1);
 	const SequenceItem* FindSequence(const std::string& name) const;
 	void RemoveSoundFromCategory(const std::string& categoryPath, const std::string& soundPath);
@@ -173,8 +184,29 @@ public:
 	bool IsMuted() const { return m_isMuted; }
 	void SetMuted(bool mute) { m_isMuted = mute; }
 
+	bool GetAutoHide() const { return m_autoHide; }
+	void SetAutoHide(bool enabled) { m_autoHide = enabled; }
+
+	bool GetDblClickPreview() const { return m_dblClickPreview; }
+	void SetDblClickPreview(bool enabled) { m_dblClickPreview = enabled; }
+
+	bool GetTtsJitter() const { return m_ttsJitter; }
+	void SetTtsJitter(bool enabled) { m_ttsJitter = enabled; }
+
+	bool GetTtsWhisper() const { return m_ttsWhisper; }
+	void SetTtsWhisper(bool enabled) { m_ttsWhisper = enabled; }
+
+	bool GetTtsAutoSay() const { return m_ttsAutoSay; }
+	void SetTtsAutoSay(bool enabled) { m_ttsAutoSay = enabled; }
+
 	bool GetTtsRandomStyle() const { return m_ttsRandomStyle; }
 	void SetTtsRandomStyle(bool enabled) { m_ttsRandomStyle = enabled; }
+
+	float GetTtsPitch() const { return m_ttsPitch; }
+	void SetTtsPitch(float pitch) { m_ttsPitch = (pitch < 0.5f) ? 0.5f : ((pitch > 2.0f) ? 2.0f : pitch); }
+
+	float GetTtsVolume() const { return m_ttsVolume; }
+	void SetTtsVolume(float volume) { m_ttsVolume = (volume < 0.0f) ? 0.0f : ((volume > 1.0f) ? 1.0f : volume); }
 
 	const std::string& GetTtsEngine() const { return m_ttsEngine; }
 	void SetTtsEngine(const std::string& engine) { m_ttsEngine = engine; }
@@ -190,10 +222,19 @@ private:
 
 	float m_masterVolume = 1.0f;
 	bool m_isMuted = false;
+	bool m_autoHide = true;
+	bool m_dblClickPreview = true;
+	float m_ttsPitch = 1.0f;
+	float m_ttsVolume = 1.0f;
+	bool m_ttsJitter = false;
+	bool m_ttsWhisper = false;
+	bool m_ttsAutoSay = false;
 	bool m_ttsRandomStyle = false;
 	std::string m_ttsEngine = "klatter";
 	std::string m_sapiVoice;
 	bool m_dotStopEnabled = true;
+	bool m_batching = false;
+	bool m_batchDirty = false;
 
 	std::vector<CategoryNode> m_categories;
 	std::vector<ReactionItem> m_reactions;
