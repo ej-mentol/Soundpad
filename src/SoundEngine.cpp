@@ -90,9 +90,17 @@ namespace
 	static std::thread s_ttsWorker;
 	static std::mutex s_pendingMonitorMutex;
 	static std::deque<PendingMonitorAudio> s_pendingMonitorAudio;
+	static std::mutex s_monitorDecodeMutex;
+	static std::condition_variable s_monitorDecodeCondition;
+	static std::deque<PendingMonitorAudio> s_monitorDecodeQueue;
+	static std::deque<PendingMonitorAudio> s_monitorReadyAudio;
+	static bool s_monitorWorkerStopping = false;
+	static bool s_monitorWorkerRunning = false;
+	static std::thread s_monitorWorker;
 	static std::atomic<uint64_t> s_audioGeneration{ 1 };
 
 	static std::mutex s_monitorMutex;
+	static std::string s_cachedGameDirectory;
 	static std::unordered_map<uint32_t, MonitorAudio> s_monitorTracks;
 	static std::unordered_map<uint32_t, uint32_t> s_coreToCallerTrackId;
 	static std::atomic<uint32_t> s_nextCallerTrackId{ 1000 };
@@ -103,6 +111,11 @@ namespace
 	void TtsWorkerMain();
 	void StartTtsWorker();
 	void StopTtsWorker();
+	void MonitorWorkerMain();
+	void StartMonitorWorker();
+	void StopMonitorWorker();
+	bool ReadPcmWav(const char* path, std::vector<int16_t>& outPcm, int& outSampleRate);
+	bool ReadMp3Pcm(const char* path, std::vector<int16_t>& outPcm, int& outSampleRate);
 
 	void TtsWorkerMain()
 	{
@@ -216,6 +229,101 @@ namespace
 		{
 			std::lock_guard<std::mutex> lock(s_ttsMutex);
 			s_ttsWorkerStopping = false;
+		}
+	}
+
+	void MonitorWorkerMain()
+	{
+		g_soundpadBackgroundThread = true;
+		for (;;)
+		{
+			PendingMonitorAudio request;
+			{
+				std::unique_lock<std::mutex> lock(s_monitorDecodeMutex);
+				s_monitorDecodeCondition.wait(lock, [] { return s_monitorWorkerStopping || !s_monitorDecodeQueue.empty(); });
+				if (s_monitorWorkerStopping)
+					return;
+				request = std::move(s_monitorDecodeQueue.front());
+				s_monitorDecodeQueue.pop_front();
+			}
+
+			if (request.generation != s_audioGeneration.load() || request.audio.filePath.empty())
+				continue;
+
+			MonitorAudio decoded;
+			decoded.volume = request.audio.volume;
+			decoded.pitch = request.audio.pitch;
+
+			int sampleRate = 0;
+			std::vector<int16_t> pcm;
+			if (ReadPcmWav(request.audio.filePath.c_str(), pcm, sampleRate) && !pcm.empty() && sampleRate > 0)
+			{
+				decoded.pcm = std::move(pcm);
+				decoded.sampleRate = sampleRate;
+			}
+			else
+			{
+				pcm.clear();
+				sampleRate = 0;
+				if (ReadMp3Pcm(request.audio.filePath.c_str(), pcm, sampleRate) && !pcm.empty() && sampleRate > 0)
+				{
+					decoded.pcm = std::move(pcm);
+					decoded.sampleRate = sampleRate;
+				}
+			}
+
+			if (decoded.pcm.empty() || request.generation != s_audioGeneration.load())
+				continue;
+
+			std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+			if (s_monitorWorkerStopping)
+				return;
+			if (s_monitorReadyAudio.size() >= 8)
+				s_monitorReadyAudio.pop_front();
+			s_monitorReadyAudio.push_back({ std::move(decoded), request.generation });
+		}
+	}
+
+	void StartMonitorWorker()
+	{
+		std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+		if (s_monitorWorkerRunning)
+			return;
+
+		if (s_cachedGameDirectory.empty() && gEngfuncs.pfnGetGameDirectory)
+		{
+			const char* currentDir = gEngfuncs.pfnGetGameDirectory();
+			if (currentDir && *currentDir)
+				s_cachedGameDirectory = currentDir;
+		}
+
+		s_monitorWorkerStopping = false;
+		try
+		{
+			s_monitorWorker = std::thread(MonitorWorkerMain);
+			s_monitorWorkerRunning = true;
+		}
+		catch (...)
+		{
+			s_monitorWorkerRunning = false;
+		}
+	}
+
+	void StopMonitorWorker()
+	{
+		{
+			std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+			s_monitorWorkerStopping = true;
+			s_monitorWorkerRunning = false;
+			s_monitorDecodeQueue.clear();
+			s_monitorReadyAudio.clear();
+		}
+		s_monitorDecodeCondition.notify_all();
+		if (s_monitorWorker.joinable())
+			s_monitorWorker.join();
+		{
+			std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+			s_monitorWorkerStopping = false;
 		}
 	}
 
@@ -525,7 +633,7 @@ namespace
 		}
 
 		// 1. Try engine's IFileSystem
-		if (g_pFileSystem)
+		if (!g_soundpadBackgroundThread && g_pFileSystem)
 		{
 			std::string fsRelative = "sound/" + sub;
 			char localPath[MAX_PATH] = {};
@@ -548,8 +656,15 @@ namespace
 		}
 
 		// 2. Direct filesystem lookup across standard GoldSrc/Sven Co-op directories
-		const char* gamedir = (gEngfuncs.pfnGetGameDirectory && gEngfuncs.pfnGetGameDirectory())
-			? gEngfuncs.pfnGetGameDirectory() : "svencoop";
+		const char* gamedir = "svencoop";
+		if (!s_cachedGameDirectory.empty())
+			gamedir = s_cachedGameDirectory.c_str();
+		else if (gEngfuncs.pfnGetGameDirectory)
+		{
+			const char* currentDir = gEngfuncs.pfnGetGameDirectory();
+			if (currentDir && *currentDir)
+				gamedir = currentDir;
+		}
 
 		const char* searchDirs[] = {
 			gamedir,
@@ -622,7 +737,7 @@ namespace
 		}
 
 		// 3. IFileSystem lookup (covers loose files or mounted archives)
-		if (g_pFileSystem)
+		if (!g_soundpadBackgroundThread && g_pFileSystem)
 		{
 			std::string sub = path;
 			for (char& c : sub)
@@ -1200,6 +1315,7 @@ static bool IsVoiceReady()
 void SoundEngine_Init()
 {
 	StartTtsWorker();
+	StartMonitorWorker();
 
 	if (s_listenerRegistered)
 	{
@@ -1269,9 +1385,15 @@ void SoundEngine_Shutdown()
 	s_listenerRegistered = false;
 	s_soundpadClientId = 0;
 	StopTtsWorker();
+	StopMonitorWorker();
 	{
 		std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
 		s_pendingMonitorAudio.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+		s_monitorDecodeQueue.clear();
+		s_monitorReadyAudio.clear();
 	}
 	VoiceExtension_Shutdown();
 }
@@ -1284,6 +1406,11 @@ void SoundEngine_OnVoiceExtensionUnloaded()
 	{
 		std::lock_guard<std::mutex> lock(s_pendingMonitorMutex);
 		s_pendingMonitorAudio.clear();
+	}
+	{
+		std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+		s_monitorDecodeQueue.clear();
+		s_monitorReadyAudio.clear();
 	}
 	{
 		std::lock_guard<std::mutex> lock(s_ttsMutex);
@@ -1394,8 +1521,8 @@ bool SoundEngine_PlayEx(const char* relativePath, const SoundPlayParams& params)
 
 		std::lock_guard<std::mutex> lock(s_monitorMutex);
 		MonitorAudio mon;
-		// Store only the path here; ProcessPending decodes and plays it on the
-		// game thread so nothing touches the engine from the listener callback.
+		// The monitor worker decodes this path off-thread; ProcessPending plays
+		// the ready PCM so the listener callback never touches the filesystem.
 		mon.filePath = relativePath;
 		mon.volume = params.volume;
 		mon.pitch = params.pitch;
@@ -1699,6 +1826,11 @@ void SoundEngine_Stop()
 		s_pendingMonitorAudio.clear();
 	}
 	{
+		std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+		s_monitorDecodeQueue.clear();
+		s_monitorReadyAudio.clear();
+	}
+	{
 		std::lock_guard<std::mutex> lock(s_ttsMutex);
 		s_pendingTtsAudio.clear();
 	}
@@ -1888,9 +2020,31 @@ void SoundEngine_ProcessPending()
 		if (pending.generation != s_audioGeneration.load())
 			continue;
 		if (!pending.audio.pcm.empty() && pending.audio.sampleRate > 0)
+		{
 			PlayWavFromMemory(pending.audio.pcm, pending.audio.sampleRate, pending.audio.volume, pending.audio.pitch);
+		}
 		else if (!pending.audio.filePath.empty())
-			SoundEngine_PreviewLocal(pending.audio.filePath.c_str(), pending.audio.volume, pending.audio.pitch, true);
+		{
+			std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+			if (s_monitorWorkerRunning)
+			{
+				if (s_monitorDecodeQueue.size() >= 16)
+					s_monitorDecodeQueue.pop_front();
+				s_monitorDecodeQueue.push_back(std::move(pending));
+				s_monitorDecodeCondition.notify_one();
+			}
+		}
+	}
+
+	std::deque<PendingMonitorAudio> decoded;
+	{
+		std::lock_guard<std::mutex> lock(s_monitorDecodeMutex);
+		decoded.swap(s_monitorReadyAudio);
+	}
+	for (auto& pending : decoded)
+	{
+		if (pending.generation == s_audioGeneration.load() && !pending.audio.pcm.empty())
+			PlayWavFromMemory(pending.audio.pcm, pending.audio.sampleRate, pending.audio.volume, pending.audio.pitch);
 	}
 
 	std::deque<PendingTtsAudio> ttsAudio;
@@ -1903,8 +2057,25 @@ void SoundEngine_ProcessPending()
 		std::lock_guard<std::mutex> lock(s_ttsMutex);
 		consoleLogs.swap(s_pendingConsoleLogs);
 	}
-	for (const auto& message : consoleLogs)
-		SafeConPrintf("%s", message.c_str());
+	if (!consoleLogs.empty())
+	{
+		IVoiceExtension* pVoice = VoiceExtension();
+		if (pVoice && pVoice->IsTransmitting())
+		{
+			std::lock_guard<std::mutex> lock(s_ttsMutex);
+			for (const std::string& message : consoleLogs)
+			{
+				if (s_pendingConsoleLogs.size() >= 64)
+					s_pendingConsoleLogs.pop_front();
+				s_pendingConsoleLogs.push_back(message);
+			}
+		}
+		else
+		{
+			for (const std::string& message : consoleLogs)
+				SafeConPrintf("%s", message.c_str());
+		}
+	}
 
 	for (auto& pending : ttsAudio)
 	{

@@ -1980,8 +1980,15 @@ static void HookHUD_CalcRefdef(struct ref_params_s* params)
 	g_currentMaxClients = params->maxclients;
 }
 
-static void UpdateContextPlayerName()
+static void UpdateContextPlayerName(double time)
 {
+	static int lastViewEntity = -1;
+	static double lastQueryTime = -1.0;
+	if (g_currentViewEntity == lastViewEntity && time - lastQueryTime < 1.0)
+		return;
+	lastViewEntity = g_currentViewEntity;
+	lastQueryTime = time;
+
 	if (!gEngfuncs.pfnGetPlayerInfo)
 		return;
 
@@ -2030,7 +2037,7 @@ void HookHUD_Frame(double time)
 	if (levelName && *levelName && CGameState::Get().GetMapName() != levelName)
 		CGameState::Get().OnMapChange(levelName);
 
-	UpdateContextPlayerName();
+	UpdateContextPlayerName(time);
 
 	SoundEngine_ProcessPending();
 	SoundEngine_OnHudFrame(time);

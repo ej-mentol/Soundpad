@@ -3961,9 +3961,16 @@ void CSoundpadFrame::OnThink()
 	}
 
 	// Update Status Label
-	PlaybackStatus st = SoundEngine_GetStatus();
 	const double statusNow = std::chrono::duration<double>(
 		std::chrono::steady_clock::now().time_since_epoch()).count();
+	static double s_lastStatusQuery = 0.0;
+	static PlaybackStatus s_cachedStatus;
+	if (statusNow - s_lastStatusQuery >= 0.1)
+	{
+		s_cachedStatus = SoundEngine_GetStatus();
+		s_lastStatusQuery = statusNow;
+	}
+	PlaybackStatus st = s_cachedStatus;
 	if (m_pStatusLabel && !m_statusOverride.empty() && statusNow < m_statusOverrideUntil)
 	{
 		m_pStatusLabel->SetText(m_statusOverride.c_str());
