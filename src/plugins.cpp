@@ -2541,6 +2541,15 @@ static void SP_Tokens_f()
 	SafeConPrintf("[Soundpad] formatted: %s\n", CGameState::Get().FormatTokens(kSample).c_str());
 }
 
+static void SP_SelfTestConfig_f()
+{
+	std::string report;
+	if (CSoundpadConfig::Get().RunSelfTest(report))
+		SafeConPrintf("[Soundpad] config selftest: %s\n", report.c_str());
+	else
+		SafeConPrintf("[Soundpad] config selftest FAILED: %s\n", report.c_str());
+}
+
 static void SP_Add_f()
 {
 	const int argc = gEngfuncs.Cmd_Argc ? gEngfuncs.Cmd_Argc() : 0;
@@ -3301,6 +3310,7 @@ void IPluginsV4::LoadClient(cl_exportfuncs_t* pExportFunc)
 			gEngfuncs.pfnAddCommand("sp_prev", SP_Prev_f);
 			gEngfuncs.pfnAddCommand("sp_dump", SP_Dump_f);
 			gEngfuncs.pfnAddCommand("sp_tokens", SP_Tokens_f);
+			gEngfuncs.pfnAddCommand("sp_selftest_config", SP_SelfTestConfig_f);
 			gEngfuncs.pfnAddCommand("sp_add", SP_Add_f);
 			gEngfuncs.pfnAddCommand("sp_addfolder", SP_AddFolder_f);
 			gEngfuncs.pfnAddCommand("spsave", SP_SaveLocal_f);

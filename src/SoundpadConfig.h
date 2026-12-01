@@ -99,6 +99,34 @@ struct CategoryNode
 	int returnIndex = -1;
 };
 
+class CSoundpadConfig;
+
+enum class SoundpadSettingType
+{
+	Bool,
+	Float,
+	String
+};
+
+struct SoundpadSettingDef
+{
+	const char* key;
+	SoundpadSettingType type;
+	float defaultValue;
+	float minValue;
+	float maxValue;
+	const char* defaultString;
+	float (*getFloat)(const CSoundpadConfig&);
+	void (*setFloat)(CSoundpadConfig&, float);
+	bool (*getBool)(const CSoundpadConfig&);
+	void (*setBool)(CSoundpadConfig&, bool);
+	const std::string& (*getString)(const CSoundpadConfig&);
+	void (*setString)(CSoundpadConfig&, const std::string&);
+};
+
+const SoundpadSettingDef* FindSoundpadSetting(const char* key);
+float ClampSoundpadSetting(const char* key, float value);
+
 class CSoundpadConfig
 {
 public:
@@ -179,7 +207,7 @@ public:
 
 	// Global Soundpad Settings
 	float GetMasterVolume() const { return m_masterVolume; }
-	void SetMasterVolume(float vol) { m_masterVolume = (vol < 0.0f) ? 0.0f : ((vol > 1.0f) ? 1.0f : vol); }
+	void SetMasterVolume(float vol) { m_masterVolume = ClampSoundpadSetting("master_volume", vol); }
 
 	bool IsMuted() const { return m_isMuted; }
 	void SetMuted(bool mute) { m_isMuted = mute; }
@@ -203,10 +231,10 @@ public:
 	void SetTtsRandomStyle(bool enabled) { m_ttsRandomStyle = enabled; }
 
 	float GetTtsPitch() const { return m_ttsPitch; }
-	void SetTtsPitch(float pitch) { m_ttsPitch = (pitch < 0.5f) ? 0.5f : ((pitch > 2.0f) ? 2.0f : pitch); }
+	void SetTtsPitch(float pitch) { m_ttsPitch = ClampSoundpadSetting("tts_pitch", pitch); }
 
 	float GetTtsVolume() const { return m_ttsVolume; }
-	void SetTtsVolume(float volume) { m_ttsVolume = (volume < 0.0f) ? 0.0f : ((volume > 1.0f) ? 1.0f : volume); }
+	void SetTtsVolume(float volume) { m_ttsVolume = ClampSoundpadSetting("tts_volume", volume); }
 
 	const std::string& GetTtsEngine() const { return m_ttsEngine; }
 	void SetTtsEngine(const std::string& engine) { m_ttsEngine = engine; }
@@ -216,9 +244,15 @@ public:
 
 	void Reload();
 
+	// Round-trips every scalar setting through soundpad/settings.json.
+	bool RunSelfTest(std::string& report);
+
 private:
 	CSoundpadConfig();
 	void PopulateDefaults();
+	void LoadSettingsJson();
+	void SaveSettingsJson() const;
+	void ApplySettingDefaults();
 
 	float m_masterVolume = 1.0f;
 	bool m_isMuted = false;

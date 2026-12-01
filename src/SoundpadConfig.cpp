@@ -10,6 +10,18 @@
 #include <algorithm>
 #include <ctime>
 #include <cstdlib>
+#include <cstring>
+#include <cmath>
+
+#if __has_include("../../MetaHook/thirdparty/rapidjson/include/rapidjson/document.h")
+#include "../../MetaHook/thirdparty/rapidjson/include/rapidjson/document.h"
+#include "../../MetaHook/thirdparty/rapidjson/include/rapidjson/stringbuffer.h"
+#include "../../MetaHook/thirdparty/rapidjson/include/rapidjson/writer.h"
+#else
+#include <rapidjson/document.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
+#endif
 
 struct KeyValuesDeleter
 {
@@ -20,6 +32,353 @@ struct KeyValuesDeleter
 	}
 };
 using KeyValuesPtr = std::unique_ptr<KeyValues, KeyValuesDeleter>;
+
+namespace
+{
+	constexpr const char* kSettingsPath = "soundpad/settings.json";
+
+	const SoundpadSettingDef kSoundpadSettings[] =
+	{
+		{ "master_volume", SoundpadSettingType::Float, 1.0f, 0.0f, 1.0f, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetMasterVolume(); },
+			[](CSoundpadConfig& c, float v) { c.SetMasterVolume(v); }, nullptr, nullptr, nullptr, nullptr },
+		{ "muted", SoundpadSettingType::Bool, 0.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.IsMuted(); },
+			[](CSoundpadConfig& c, bool v) { c.SetMuted(v); }, nullptr, nullptr },
+		{ "tts_pitch", SoundpadSettingType::Float, 1.0f, 0.5f, 2.0f, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetTtsPitch(); },
+			[](CSoundpadConfig& c, float v) { c.SetTtsPitch(v); }, nullptr, nullptr, nullptr, nullptr },
+		{ "tts_volume", SoundpadSettingType::Float, 1.0f, 0.01f, 1.0f, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetTtsVolume(); },
+			[](CSoundpadConfig& c, float v) { c.SetTtsVolume(v); }, nullptr, nullptr, nullptr, nullptr },
+		{ "tts_engine", SoundpadSettingType::String, 0.0f, 0.0f, 0.0f, "klatter",
+			nullptr, nullptr, nullptr, nullptr,
+			[](const CSoundpadConfig& c) -> const std::string& { return c.GetTtsEngine(); },
+			[](CSoundpadConfig& c, const std::string& v) { c.SetTtsEngine(v); } },
+		{ "sapi_voice", SoundpadSettingType::String, 0.0f, 0.0f, 0.0f, "",
+			nullptr, nullptr, nullptr, nullptr,
+			[](const CSoundpadConfig& c) -> const std::string& { return c.GetSapiVoice(); },
+			[](CSoundpadConfig& c, const std::string& v) { c.SetSapiVoice(v); } },
+		{ "tts_random_style", SoundpadSettingType::Bool, 0.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetTtsRandomStyle(); },
+			[](CSoundpadConfig& c, bool v) { c.SetTtsRandomStyle(v); }, nullptr, nullptr },
+		{ "tts_jitter", SoundpadSettingType::Bool, 0.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetTtsJitter(); },
+			[](CSoundpadConfig& c, bool v) { c.SetTtsJitter(v); }, nullptr, nullptr },
+		{ "tts_whisper", SoundpadSettingType::Bool, 0.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetTtsWhisper(); },
+			[](CSoundpadConfig& c, bool v) { c.SetTtsWhisper(v); }, nullptr, nullptr },
+		{ "tts_autosay", SoundpadSettingType::Bool, 0.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetTtsAutoSay(); },
+			[](CSoundpadConfig& c, bool v) { c.SetTtsAutoSay(v); }, nullptr, nullptr },
+		{ "autohide", SoundpadSettingType::Bool, 1.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetAutoHide(); },
+			[](CSoundpadConfig& c, bool v) { c.SetAutoHide(v); }, nullptr, nullptr },
+		{ "dblclick_preview", SoundpadSettingType::Bool, 1.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.GetDblClickPreview(); },
+			[](CSoundpadConfig& c, bool v) { c.SetDblClickPreview(v); }, nullptr, nullptr },
+		{ "dot_stop", SoundpadSettingType::Bool, 1.0f, 0.0f, 1.0f, nullptr,
+			nullptr, nullptr,
+			[](const CSoundpadConfig& c) { return c.IsDotStopEnabled(); },
+			[](CSoundpadConfig& c, bool v) { c.SetDotStopEnabled(v); }, nullptr, nullptr },
+	};
+
+	bool ReadSettingsBytes(std::vector<char>& out)
+	{
+		out.clear();
+		if (g_pFileSystem)
+		{
+			FileHandle_t file = g_pFileSystem->Open(kSettingsPath, "rb");
+			if (file)
+			{
+				const int size = g_pFileSystem->Size(file);
+				if (size > 0)
+				{
+					out.resize(static_cast<size_t>(size));
+					const int read = g_pFileSystem->Read(out.data(), size, file);
+					g_pFileSystem->Close(file);
+					if (read == size)
+						return true;
+					out.clear();
+				}
+				else
+				{
+					g_pFileSystem->Close(file);
+				}
+			}
+		}
+
+		std::ifstream file(kSettingsPath, std::ios::binary | std::ios::ate);
+		if (!file.is_open())
+			return false;
+
+		const std::streamsize size = file.tellg();
+		if (size <= 0)
+			return false;
+		file.seekg(0, std::ios::beg);
+		out.resize(static_cast<size_t>(size));
+		return file.read(out.data(), size).good();
+	}
+
+	bool WriteSettingsBytes(const char* data, size_t size)
+	{
+		if (!data || size == 0)
+			return false;
+
+		const std::string tempPath = std::string(kSettingsPath) + ".tmp";
+		bool saved = false;
+
+		if (g_pFileSystem)
+		{
+			FileHandle_t file = g_pFileSystem->Open(tempPath.c_str(), "wb");
+			if (file)
+			{
+				const int written = g_pFileSystem->Write(data, static_cast<int>(size), file);
+				g_pFileSystem->Close(file);
+				if (written == static_cast<int>(size))
+				{
+					char tempLocal[1024] = {};
+					char destinationLocal[1024] = {};
+					if (g_pFileSystem->GetLocalPath(tempPath.c_str(), tempLocal, sizeof(tempLocal)) && tempLocal[0] &&
+						g_pFileSystem->GetLocalPath(kSettingsPath, destinationLocal, sizeof(destinationLocal)) && destinationLocal[0])
+					{
+						std::error_code ec;
+						std::filesystem::rename(tempLocal, destinationLocal, ec);
+						saved = !ec;
+						if (ec)
+							std::filesystem::remove(tempLocal, ec);
+					}
+				}
+				if (!saved)
+					g_pFileSystem->RemoveFile(tempPath.c_str(), NULL);
+			}
+		}
+
+		if (!saved)
+		{
+			std::ofstream file(kSettingsPath, std::ios::binary);
+			if (file.is_open())
+			{
+				file.write(data, static_cast<std::streamsize>(size));
+				saved = file.good();
+			}
+		}
+
+		return saved;
+	}
+
+	void RemoveSettingsFile()
+	{
+		if (g_pFileSystem)
+			g_pFileSystem->RemoveFile(kSettingsPath, NULL);
+		std::error_code ec;
+		std::filesystem::remove(kSettingsPath, ec);
+	}
+}
+
+const SoundpadSettingDef* FindSoundpadSetting(const char* key)
+{
+	if (!key)
+		return nullptr;
+	for (const SoundpadSettingDef& setting : kSoundpadSettings)
+	{
+		if (std::strcmp(setting.key, key) == 0)
+			return &setting;
+	}
+	return nullptr;
+}
+
+float ClampSoundpadSetting(const char* key, float value)
+{
+	const SoundpadSettingDef* setting = FindSoundpadSetting(key);
+	if (!setting || setting->type == SoundpadSettingType::String)
+		return value;
+	return (std::clamp)(value, setting->minValue, setting->maxValue);
+}
+
+void CSoundpadConfig::ApplySettingDefaults()
+{
+	for (const SoundpadSettingDef& setting : kSoundpadSettings)
+	{
+		switch (setting.type)
+		{
+		case SoundpadSettingType::Bool:
+			if (setting.setBool)
+				setting.setBool(*this, setting.defaultValue != 0.0f);
+			break;
+		case SoundpadSettingType::Float:
+			if (setting.setFloat)
+				setting.setFloat(*this, setting.defaultValue);
+			break;
+		case SoundpadSettingType::String:
+			if (setting.setString)
+				setting.setString(*this, setting.defaultString ? setting.defaultString : "");
+			break;
+		}
+	}
+}
+
+void CSoundpadConfig::LoadSettingsJson()
+{
+	std::vector<char> bytes;
+	if (!ReadSettingsBytes(bytes) || bytes.empty())
+	{
+		SaveSettingsJson();
+		return;
+	}
+
+	rapidjson::Document document;
+	document.Parse(bytes.data(), bytes.size());
+	if (document.HasParseError() || !document.IsObject())
+	{
+		ApplySettingDefaults();
+		SaveSettingsJson();
+		return;
+	}
+
+	ApplySettingDefaults();
+	for (const SoundpadSettingDef& setting : kSoundpadSettings)
+	{
+		if (!document.HasMember(setting.key))
+			continue;
+
+		const rapidjson::Value& value = document[setting.key];
+		switch (setting.type)
+		{
+		case SoundpadSettingType::Bool:
+			if (value.IsBool() && setting.setBool)
+				setting.setBool(*this, value.GetBool());
+			break;
+		case SoundpadSettingType::Float:
+			if (value.IsNumber() && setting.setFloat)
+				setting.setFloat(*this, (std::clamp)(static_cast<float>(value.GetDouble()), setting.minValue, setting.maxValue));
+			break;
+		case SoundpadSettingType::String:
+			if (value.IsString() && setting.setString)
+				setting.setString(*this, std::string(value.GetString(), value.GetStringLength()));
+			break;
+		}
+	}
+
+	if (m_ttsEngine != "klatter" && m_ttsEngine != "sapi")
+		m_ttsEngine = "klatter";
+}
+
+void CSoundpadConfig::SaveSettingsJson() const
+{
+	rapidjson::Document document;
+	document.SetObject();
+	rapidjson::Document::AllocatorType& allocator = document.GetAllocator();
+	document.AddMember("version", 1, allocator);
+
+	for (const SoundpadSettingDef& setting : kSoundpadSettings)
+	{
+		rapidjson::Value name(setting.key, allocator);
+		rapidjson::Value value;
+		switch (setting.type)
+		{
+		case SoundpadSettingType::Bool:
+			value.SetBool(setting.getBool ? setting.getBool(*this) : false);
+			break;
+		case SoundpadSettingType::Float:
+			value.SetDouble(setting.getFloat ? static_cast<double>(setting.getFloat(*this)) : 0.0);
+			break;
+		case SoundpadSettingType::String:
+		{
+			const std::string& text = setting.getString ? setting.getString(*this) : std::string();
+			value.SetString(text.c_str(), static_cast<rapidjson::SizeType>(text.size()), allocator);
+			break;
+		}
+		}
+		document.AddMember(name, value, allocator);
+	}
+
+	rapidjson::StringBuffer buffer;
+	rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+	document.Accept(writer);
+	WriteSettingsBytes(buffer.GetString(), buffer.GetSize());
+}
+
+bool CSoundpadConfig::RunSelfTest(std::string& report)
+{
+	SaveSettingsJson();
+	std::vector<char> snapshot;
+	ReadSettingsBytes(snapshot);
+
+	std::string failures;
+	size_t checked = 0;
+
+	const auto fail = [&](const SoundpadSettingDef& setting, const char* what)
+	{
+		if (!failures.empty())
+			failures += ", ";
+		failures += std::string(setting.key) + " (" + what + ")";
+	};
+
+	for (const SoundpadSettingDef& setting : kSoundpadSettings)
+	{
+		if (setting.type == SoundpadSettingType::Bool && setting.setBool && setting.getBool)
+		{
+			const bool values[] = { false, true };
+			for (bool value : values)
+			{
+				setting.setBool(*this, value);
+				SaveSettingsJson();
+				LoadSettingsJson();
+				if (setting.getBool(*this) != value)
+					fail(setting, "bool");
+				++checked;
+			}
+		}
+		else if (setting.type == SoundpadSettingType::Float && setting.setFloat && setting.getFloat)
+		{
+			const float values[] = { setting.minValue, setting.maxValue, (setting.minValue + setting.maxValue) * 0.5f };
+			for (float value : values)
+			{
+				setting.setFloat(*this, value);
+				SaveSettingsJson();
+				LoadSettingsJson();
+				if (std::fabs(setting.getFloat(*this) - value) > 0.001f)
+					fail(setting, "float");
+				++checked;
+			}
+		}
+		else if (setting.type == SoundpadSettingType::String && setting.setString && setting.getString)
+		{
+			std::vector<std::string> values;
+			if (std::strcmp(setting.key, "tts_engine") == 0)
+				values = { "klatter", "sapi" };
+			else
+				values = { setting.defaultString ? setting.defaultString : "", "self test" };
+
+			for (const std::string& value : values)
+			{
+				setting.setString(*this, value);
+				SaveSettingsJson();
+				LoadSettingsJson();
+				if (setting.getString(*this) != value)
+					fail(setting, "string");
+				++checked;
+			}
+		}
+	}
+
+	if (!snapshot.empty())
+		WriteSettingsBytes(snapshot.data(), snapshot.size());
+	else
+		RemoveSettingsFile();
+	LoadSettingsJson();
+
+	report = failures.empty() ? ("OK (" + std::to_string(checked) + " checks)") : failures;
+	return failures.empty();
+}
 
 CSoundpadConfig& CSoundpadConfig::Get()
 {
@@ -264,19 +623,9 @@ void CSoundpadConfig::Save(bool verbose)
 	if (!EnsureKeyValuesSystem())
 		return;
 
+	SaveSettingsJson();
+
 	KeyValuesPtr root(new KeyValues("Soundpad"));
-	root->SetFloat("master_volume", m_masterVolume);
-	root->SetInt("muted", m_isMuted ? 1 : 0);
-	root->SetInt("tts_random_style", m_ttsRandomStyle ? 1 : 0);
-	root->SetString("tts_engine", m_ttsEngine.c_str());
-	root->SetString("sapi_voice", m_sapiVoice.c_str());
-	root->SetFloat("tts_pitch", m_ttsPitch);
-	root->SetFloat("tts_volume", m_ttsVolume);
-	root->SetInt("autohide", m_autoHide ? 1 : 0);
-	root->SetInt("dblclick_preview", m_dblClickPreview ? 1 : 0);
-	root->SetInt("tts_jitter", m_ttsJitter ? 1 : 0);
-	root->SetInt("tts_whisper", m_ttsWhisper ? 1 : 0);
-	root->SetInt("tts_autosay", m_ttsAutoSay ? 1 : 0);
 
 	KeyValues* catsKv = new KeyValues("categories");
 	for (const auto& cat : m_categories)
@@ -372,21 +721,6 @@ void CSoundpadConfig::Save(bool verbose)
 		}
 		root->AddSubKey(bansKv);
 	}
-
-	KeyValues* settingsKv = new KeyValues("settings");
-	settingsKv->SetInt("dot_stop", m_dotStopEnabled ? 1 : 0);
-	settingsKv->SetInt("tts_random_style", m_ttsRandomStyle ? 1 : 0);
-	settingsKv->SetString("tts_engine", m_ttsEngine.c_str());
-	settingsKv->SetString("sapi_voice", m_sapiVoice.c_str());
-	settingsKv->SetFloat("master_volume", m_masterVolume);
-	settingsKv->SetFloat("tts_pitch", m_ttsPitch);
-	settingsKv->SetFloat("tts_volume", m_ttsVolume);
-	settingsKv->SetInt("autohide", m_autoHide ? 1 : 0);
-	settingsKv->SetInt("dblclick_preview", m_dblClickPreview ? 1 : 0);
-	settingsKv->SetInt("tts_jitter", m_ttsJitter ? 1 : 0);
-	settingsKv->SetInt("tts_whisper", m_ttsWhisper ? 1 : 0);
-	settingsKv->SetInt("tts_autosay", m_ttsAutoSay ? 1 : 0);
-	root->AddSubKey(settingsKv);
 
 	bool saved = false;
 
@@ -531,6 +865,7 @@ void CSoundpadConfig::Load()
 	if (!loaded)
 	{
 		PopulateDefaults();
+		LoadSettingsJson();
 		Save();
 		return;
 	}
@@ -547,6 +882,26 @@ void CSoundpadConfig::Load()
 	m_ttsJitter = (root->GetInt("tts_jitter", 0) != 0);
 	m_ttsWhisper = (root->GetInt("tts_whisper", 0) != 0);
 	m_ttsAutoSay = (root->GetInt("tts_autosay", 0) != 0);
+
+	KeyValues* settingsKv = root->FindKey("settings");
+	if (settingsKv)
+	{
+		m_dotStopEnabled = (settingsKv->GetInt("dot_stop", 1) != 0);
+		m_ttsRandomStyle = (settingsKv->GetInt("tts_random_style", 0) != 0);
+		m_ttsEngine = settingsKv->GetString("tts_engine", m_ttsEngine.c_str());
+		m_sapiVoice = settingsKv->GetString("sapi_voice", m_sapiVoice.c_str());
+		m_masterVolume = settingsKv->GetFloat("master_volume", 1.0f);
+		m_ttsPitch = settingsKv->GetFloat("tts_pitch", m_ttsPitch);
+		m_ttsVolume = settingsKv->GetFloat("tts_volume", m_ttsVolume);
+		m_autoHide = (settingsKv->GetInt("autohide", m_autoHide ? 1 : 0) != 0);
+		m_dblClickPreview = (settingsKv->GetInt("dblclick_preview", m_dblClickPreview ? 1 : 0) != 0);
+		m_ttsJitter = (settingsKv->GetInt("tts_jitter", m_ttsJitter ? 1 : 0) != 0);
+		m_ttsWhisper = (settingsKv->GetInt("tts_whisper", m_ttsWhisper ? 1 : 0) != 0);
+		m_ttsAutoSay = (settingsKv->GetInt("tts_autosay", m_ttsAutoSay ? 1 : 0) != 0);
+	}
+
+	// JSON is the source of scalars; the VDF values above only seed a missing file.
+	LoadSettingsJson();
 
 	m_categories.clear();
 	KeyValues* catsKv = root->FindKey("categories");
@@ -622,23 +977,6 @@ void CSoundpadConfig::Load()
 			}
 			m_sequences.push_back(std::move(seq));
 		}
-	}
-
-	KeyValues* settingsKv = root->FindKey("settings");
-	if (settingsKv)
-	{
-		m_dotStopEnabled = (settingsKv->GetInt("dot_stop", 1) != 0);
-		m_ttsRandomStyle = (settingsKv->GetInt("tts_random_style", 0) != 0);
-		m_ttsEngine = settingsKv->GetString("tts_engine", m_ttsEngine.c_str());
-		m_sapiVoice = settingsKv->GetString("sapi_voice", m_sapiVoice.c_str());
-		m_masterVolume = settingsKv->GetFloat("master_volume", 1.0f);
-		m_ttsPitch = settingsKv->GetFloat("tts_pitch", m_ttsPitch);
-		m_ttsVolume = settingsKv->GetFloat("tts_volume", m_ttsVolume);
-		m_autoHide = (settingsKv->GetInt("autohide", m_autoHide ? 1 : 0) != 0);
-		m_dblClickPreview = (settingsKv->GetInt("dblclick_preview", m_dblClickPreview ? 1 : 0) != 0);
-		m_ttsJitter = (settingsKv->GetInt("tts_jitter", m_ttsJitter ? 1 : 0) != 0);
-		m_ttsWhisper = (settingsKv->GetInt("tts_whisper", m_ttsWhisper ? 1 : 0) != 0);
-		m_ttsAutoSay = (settingsKv->GetInt("tts_autosay", m_ttsAutoSay ? 1 : 0) != 0);
 	}
 
 	m_chatAliases.clear();

@@ -19,6 +19,17 @@
 
 vgui::DHANDLE<CSoundpadFrame> g_hSoundpadFrame;
 
+static void ApplySliderRange(vgui::Slider* slider, const char* key)
+{
+	if (!slider)
+		return;
+	const SoundpadSettingDef* setting = FindSoundpadSetting(key);
+	if (!setting || setting->type != SoundpadSettingType::Float)
+		return;
+	slider->SetRange(static_cast<int>(setting->minValue * 100.0f + 0.5f),
+		static_cast<int>(setting->maxValue * 100.0f + 0.5f));
+}
+
 // -------------------------------------------------------------------------------------------------
 // Dynamic Game Reactions Dialog
 // -------------------------------------------------------------------------------------------------
@@ -1210,7 +1221,7 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 	m_pMasterVolLabel = new vgui::Label(this, "MasterVolLabel", mvBuf);
 
 	m_pMasterVolSlider = new vgui::Slider(this, "MasterVolSlider");
-	m_pMasterVolSlider->SetRange(0, 100);
+	ApplySliderRange(m_pMasterVolSlider, "master_volume");
 	m_pMasterVolSlider->SetValue(initMv, false);
 	m_pMasterVolSlider->AddActionSignalTarget(this);
 
@@ -1488,13 +1499,13 @@ CSoundpadFrame::CSoundpadFrame(vgui::Panel* parent)
 
 	m_pTtsVolLabel = new vgui::Label(m_pTabTTS, "TtsVolLabel", "Volume: 1.00");
 	m_pTtsVolSlider = new vgui::Slider(m_pTabTTS, "TtsVolSlider");
-	m_pTtsVolSlider->SetRange(1, 100);
+	ApplySliderRange(m_pTtsVolSlider, "tts_volume");
 	m_pTtsVolSlider->SetValue(static_cast<int>(CSoundpadConfig::Get().GetTtsVolume() * 100.0f + 0.5f), false);
 	m_pTtsVolSlider->AddActionSignalTarget(this);
 
 	m_pTtsPitchLabel = new vgui::Label(m_pTabTTS, "TtsPitchLabel", "Base Pitch: 1.00");
 	m_pTtsPitchSlider = new vgui::Slider(m_pTabTTS, "TtsPitchSlider");
-	m_pTtsPitchSlider->SetRange(50, 200);
+	ApplySliderRange(m_pTtsPitchSlider, "tts_pitch");
 	m_pTtsPitchSlider->SetValue(static_cast<int>(CSoundpadConfig::Get().GetTtsPitch() * 100.0f + 0.5f), false);
 	m_pTtsPitchSlider->AddActionSignalTarget(this);
 	SyncTtsControls();

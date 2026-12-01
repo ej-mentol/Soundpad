@@ -17,7 +17,7 @@ endfunction()
 function(soundpad_validate_metahook_source source)
     foreach(required include/metahook.h include/HLSDK/common/interface.cpp
         include/Interface/IPlugins.h include/SourceSDK/tier1/KeyValues.cpp
-        include/vgui_controls/Panel.cpp)
+        include/vgui_controls/Panel.cpp thirdparty/rapidjson/include/rapidjson/document.h)
         if(NOT EXISTS "${source}/${required}" OR IS_DIRECTORY "${source}/${required}")
             message(FATAL_ERROR "METAHOOK_SOURCE_PATH is missing ${required}: ${source}")
         endif()

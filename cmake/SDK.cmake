@@ -52,5 +52,6 @@ function(soundpad_use_sdk target)
         "${METAHOOK_SOURCE_PATH}/include/SourceSDK/tier1"
         "${METAHOOK_SOURCE_PATH}/include/SourceSDK/vstdlib"
         "${METAHOOK_SOURCE_PATH}/include/SteamSDK"
+        "${METAHOOK_SOURCE_PATH}/thirdparty/rapidjson/include"
     )
 endfunction()
