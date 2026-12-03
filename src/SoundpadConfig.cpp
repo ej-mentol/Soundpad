@@ -137,6 +137,7 @@ namespace
 
 		if (g_pFileSystem)
 		{
+			g_pFileSystem->CreateDirHierarchy("soundpad", NULL);
 			FileHandle_t file = g_pFileSystem->Open(tempPath.c_str(), "wb");
 			if (file)
 			{
@@ -145,12 +146,12 @@ namespace
 				if (written == static_cast<int>(size))
 				{
 					char tempLocal[1024] = {};
-					char destinationLocal[1024] = {};
-					if (g_pFileSystem->GetLocalPath(tempPath.c_str(), tempLocal, sizeof(tempLocal)) && tempLocal[0] &&
-						g_pFileSystem->GetLocalPath(kSettingsPath, destinationLocal, sizeof(destinationLocal)) && destinationLocal[0])
+					if (g_pFileSystem->GetLocalPath(tempPath.c_str(), tempLocal, sizeof(tempLocal)) && tempLocal[0])
 					{
+						std::filesystem::path destination(tempLocal);
+						destination.replace_filename("settings.json");
 						std::error_code ec;
-						std::filesystem::rename(tempLocal, destinationLocal, ec);
+						std::filesystem::rename(tempLocal, destination, ec);
 						saved = !ec;
 						if (ec)
 							std::filesystem::remove(tempLocal, ec);
@@ -163,7 +164,16 @@ namespace
 
 		if (!saved)
 		{
-			std::ofstream file(kSettingsPath, std::ios::binary);
+			std::filesystem::path destination(kSettingsPath);
+			char vdfLocal[1024] = {};
+			if (g_pFileSystem && g_pFileSystem->GetLocalPath("soundpad/soundpad.vdf", vdfLocal, sizeof(vdfLocal)) && vdfLocal[0])
+				destination = std::filesystem::path(vdfLocal).parent_path() / "settings.json";
+
+			std::error_code ec;
+			if (!destination.parent_path().empty())
+				std::filesystem::create_directories(destination.parent_path(), ec);
+
+			std::ofstream file(destination, std::ios::binary);
 			if (file.is_open())
 			{
 				file.write(data, static_cast<std::streamsize>(size));
