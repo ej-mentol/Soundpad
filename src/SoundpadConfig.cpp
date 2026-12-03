@@ -286,7 +286,6 @@ void CSoundpadConfig::SaveSettingsJson() const
 	rapidjson::Document document;
 	document.SetObject();
 	rapidjson::Document::AllocatorType& allocator = document.GetAllocator();
-	document.AddMember("version", 1, allocator);
 
 	for (const SoundpadSettingDef& setting : kSoundpadSettings)
 	{
