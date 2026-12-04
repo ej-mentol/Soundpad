@@ -1,5 +1,6 @@
 #include "SoundpadConfig.h"
 #include "plugins.h"
+#include "DebugLog.h"
 
 #include <IKeyValuesSystem.h>
 #include <KeyValues.h>
@@ -840,6 +841,25 @@ void CSoundpadConfig::Load()
 	KeyValuesPtr root(new KeyValues("Soundpad"));
 	bool loaded = false;
 	bool loadedFromLegacy = false;
+	bool configFileExists = false;
+
+	if (g_pFileSystem)
+	{
+		const char* existingPaths[] = { m_configFilePath.c_str(), "svencoop/soundpad.vdf", "soundpad.vdf" };
+		for (const char* existingPath : existingPaths)
+		{
+			if (g_pFileSystem->FileExists(existingPath))
+			{
+				configFileExists = true;
+				break;
+			}
+		}
+	}
+	if (!configFileExists)
+	{
+		std::ifstream probe(m_configFilePath, std::ios::binary);
+		configFileExists = probe.is_open();
+	}
 
 	// 1. Try loading via g_pFileSystem
 	if (g_pFileSystem)
@@ -885,9 +905,23 @@ void CSoundpadConfig::Load()
 
 	if (!loaded)
 	{
-		PopulateDefaults();
-		LoadSettingsJson();
-		Save();
+		if (!configFileExists)
+		{
+			PopulateDefaults();
+			LoadSettingsJson();
+			Save();
+		}
+		else
+		{
+			// A readable file that failed to parse must not be replaced by defaults.
+			m_categories.clear();
+			m_reactions.clear();
+			m_sequences.clear();
+			m_chatAliases.clear();
+			m_bannedPlayers.clear();
+			DebuLog("CSoundpadConfig::Load: existing soundpad.vdf failed to parse; keeping it untouched");
+			LoadSettingsJson();
+		}
 		return;
 	}
 
@@ -1046,8 +1080,7 @@ void CSoundpadConfig::Load()
 
 	if (m_categories.empty())
 	{
-		PopulateDefaults();
-		Save();
+		DebuLog("CSoundpadConfig::Load: soundpad.vdf has no categories; keeping it untouched");
 	}
 	else
 	{
