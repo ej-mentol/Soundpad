@@ -92,9 +92,10 @@ not silently consume the next tracks.
 | `sp_add <path> [category] [title]` | Add a file to the library |
 | `sp_addfolder <dir> [category]` | Import a folder |
 | `spsave`, `sp_save` | Save the library |
-| `sp_reload` | Reload `soundpad.vdf` |
+| `sp_reload` | Reload `soundpad.vdf` and `settings.json` |
 | `sp_dump` | Voice backend, transmitting state, mute and master volume |
 | `sp_tokens` | Print the current values of the `%...%` game-state tokens |
+| `sp_selftest_config` | Round-trip every persisted scalar setting through `settings.json` |
 | `sp_trigger <death\|damage\|kill\|chat\|cmd\|teamdeath> [param]` | Fire a reaction manually |
 | `sp_seq_play <name>` | Run a macro |
 | `sp_medic`, `sp_call_medic` | Fire the `Command` reaction named `medic` |
@@ -112,7 +113,7 @@ not silently consume the next tracks.
 | `sp_mic_duck` | `1` | Pause playback while `+voicerecord` is held |
 | `sp_pause_on_mic` | `0` | Alias of `sp_mic_duck` |
 | `sp_reactions` | `1` | Enable event reactions |
-| `sp_autohide` | `1` | Hide the window when the game UI opens |
+| `sp_autohide` | `1` | Persisted; currently no effect |
 | `sp_tts_engine` | `klatter` | `klatter` or `sapi` |
 | `sp_sapi_voice` | empty | SAPI5 voice name |
 | `sp_tts_volume`, `sp_tts_pitch` | `1.0` | TTS level and base pitch |
@@ -122,15 +123,24 @@ not silently consume the next tracks.
 | `sp_tts_random_style` | `0` | Random voice style per phrase |
 | `sp_medic_auto` | `0` | Call the medic automatically below the threshold |
 
-All variables are runtime-only (not archived in `config.cfg`).
+Cvars are runtime-only (not archived in `config.cfg`). The values that have a
+UI control are also persisted in `settings.json` and restored on load.
 
 ## Configuration
 
-The library is stored in `svencoop/soundpad/soundpad.vdf` (KeyValues). The file
-is created with a small Half-Life template on first run. Audio files added from
-the `+ File` button are copied under `svencoop/sound/soundpad/`.
+The sound library, categories, chat triggers, hotkeys, reactions, macros,
+aliases and bans stay in `svencoop/soundpad/soundpad.vdf` (KeyValues). Scalar
+settings (volumes, mute, TTS engine/voice/pitch/volume, booleans and sliders)
+are stored in `svencoop/soundpad/settings.json` (JSON).
 
-Changes are written to the file as they are made; `Save` in the window or `sp_save` rewrites it explicitly.
+On the first run with an old VDF, its scalar keys are read once and written to
+`settings.json`; after that JSON is authoritative. Missing keys fall back to
+defaults, wrong types are ignored, and numbers are clamped to the same ranges
+the UI uses. The VDF is left untouched by migration and simply stops emitting
+scalar keys on its next save.
+
+Changes are written as they are made; `Save` in the window or `sp_save`
+rewrites the library explicitly.
 
 ## Limitations
 
@@ -147,7 +157,9 @@ Changes are written to the file as they are made; `Save` in the window or `sp_sa
 
 Visual Studio 2022, `Release | Win32`, static CRT. The project needs the MetaHook
 SDK: set `METAHOOK_SOURCE_PATH`, or keep a `MetaHook` checkout next to the
-plugin directory (`..\..\MetaHook`). VGUI2 interfaces are vendored in `include/`.
+plugin directory (`..\..\MetaHook`). The MetaHook checkout must include
+`thirdparty/rapidjson` (initialized submodules); CMake validates this. VGUI2
+interfaces are vendored in `include/`.
 
 ```
 build_plugin.bat

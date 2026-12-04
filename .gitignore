@@ -7,10 +7,8 @@
 /Release/
 /Release_AVX2/
 
-# Binary test runners and local backup libraries
+# Binary test runners and local backups
 *.bak
-lib/*.bak
-lib/*.lib.*
 
 # Local working notes and review drafts
 /memory/
