@@ -144,6 +144,9 @@ rewrites the library explicitly.
 
 ## Limitations
 
+See `KNOWN_ISSUES.md` for the current list of knowingly incomplete behavior.
+The bullets below cover the build and distribution constraints.
+
 - Broadcasting requires VoiceExtension; without it sounds are local only.
 - Effect processing (reverb, tremolo, fades) and the timeline slicer are
   disabled in this build. They only ever worked on WAV because Soundpad decodes
