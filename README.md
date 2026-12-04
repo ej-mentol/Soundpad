@@ -177,13 +177,10 @@ cmake --build build --config Release
 
 ## Known issues
 
-Version 0.0.2-dev is a development snapshot. These are knowingly incomplete
-behaviors, not commitments to a fix date:
-
 - `%name%` expands to the local player's name; the spectated/crosshair player
   is not resolved yet.
 - Macros are provisional: they can be created, played and deleted, but the
-  feature is not part of the stable surface and may change.
+  feature is not part of the stable surface.
 - OGG files have no local preview or monitor; broadcasting them through
   VoiceExtension works. Reverb, Zigzag and slicing remain WAV-only.
 - Sounds that exist only inside a mounted game archive have no local monitor;
@@ -201,7 +198,7 @@ behaviors, not commitments to a fix date:
 - CMake requires `thirdparty/rapidjson` inside the MetaHook checkout
   (initialized submodules); a clone without it fails validation.
 - `sp_selftest_config` is a manual command and has not been exercised in a
-  live game session yet.
+  live game session.
 
 ## License
 
