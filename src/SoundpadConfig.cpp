@@ -90,9 +90,17 @@ namespace
 			[](CSoundpadConfig& c, bool v) { c.SetDotStopEnabled(v); }, nullptr, nullptr },
 	};
 
-	bool ReadSettingsBytes(std::vector<char>& out)
+	bool SettingsJsonExists()
 	{
-		out.clear();
+		if (g_pFileSystem && g_pFileSystem->FileExists(kSettingsPath))
+			return true;
+
+		std::ifstream file(kSettingsPath, std::ios::binary);
+		return file.is_open();
+	}
+
+	bool ReadSettingsBytes(std::vector<char>& out)
+	{		out.clear();
 		if (g_pFileSystem)
 		{
 			FileHandle_t file = g_pFileSystem->Open(kSettingsPath, "rb");
@@ -883,36 +891,37 @@ void CSoundpadConfig::Load()
 		return;
 	}
 
-	m_masterVolume = root->GetFloat("master_volume", 1.0f);
-	m_isMuted = (root->GetInt("muted", 0) != 0);
-	m_ttsRandomStyle = (root->GetInt("tts_random_style", 0) != 0);
-	m_ttsEngine = root->GetString("tts_engine", "klatter");
-	m_sapiVoice = root->GetString("sapi_voice", "");
-	m_ttsPitch = root->GetFloat("tts_pitch", 1.0f);
-	m_ttsVolume = root->GetFloat("tts_volume", 1.0f);
-	m_autoHide = (root->GetInt("autohide", 1) != 0);
-	m_dblClickPreview = (root->GetInt("dblclick_preview", 1) != 0);
-	m_ttsJitter = (root->GetInt("tts_jitter", 0) != 0);
-	m_ttsWhisper = (root->GetInt("tts_whisper", 0) != 0);
-	m_ttsAutoSay = (root->GetInt("tts_autosay", 0) != 0);
-
-	KeyValues* settingsKv = root->FindKey("settings");
-	if (settingsKv)
+	if (!SettingsJsonExists())
 	{
-		m_dotStopEnabled = (settingsKv->GetInt("dot_stop", 1) != 0);
-		m_ttsRandomStyle = (settingsKv->GetInt("tts_random_style", 0) != 0);
-		m_ttsEngine = settingsKv->GetString("tts_engine", m_ttsEngine.c_str());
-		m_sapiVoice = settingsKv->GetString("sapi_voice", m_sapiVoice.c_str());
-		m_masterVolume = settingsKv->GetFloat("master_volume", 1.0f);
-		m_ttsPitch = settingsKv->GetFloat("tts_pitch", m_ttsPitch);
-		m_ttsVolume = settingsKv->GetFloat("tts_volume", m_ttsVolume);
-		m_autoHide = (settingsKv->GetInt("autohide", m_autoHide ? 1 : 0) != 0);
-		m_dblClickPreview = (settingsKv->GetInt("dblclick_preview", m_dblClickPreview ? 1 : 0) != 0);
-		m_ttsJitter = (settingsKv->GetInt("tts_jitter", m_ttsJitter ? 1 : 0) != 0);
-		m_ttsWhisper = (settingsKv->GetInt("tts_whisper", m_ttsWhisper ? 1 : 0) != 0);
-		m_ttsAutoSay = (settingsKv->GetInt("tts_autosay", m_ttsAutoSay ? 1 : 0) != 0);
+		m_masterVolume = root->GetFloat("master_volume", 1.0f);
+		m_isMuted = (root->GetInt("muted", 0) != 0);
+		m_ttsRandomStyle = (root->GetInt("tts_random_style", 0) != 0);
+		m_ttsEngine = root->GetString("tts_engine", "klatter");
+		m_sapiVoice = root->GetString("sapi_voice", "");
+		m_ttsPitch = root->GetFloat("tts_pitch", 1.0f);
+		m_ttsVolume = root->GetFloat("tts_volume", 1.0f);
+		m_autoHide = (root->GetInt("autohide", 1) != 0);
+		m_dblClickPreview = (root->GetInt("dblclick_preview", 1) != 0);
+		m_ttsJitter = (root->GetInt("tts_jitter", 0) != 0);
+		m_ttsWhisper = (root->GetInt("tts_whisper", 0) != 0);
+		m_ttsAutoSay = (root->GetInt("tts_autosay", 0) != 0);
+		KeyValues* settingsKv = root->FindKey("settings");
+		if (settingsKv)
+		{
+			m_dotStopEnabled = (settingsKv->GetInt("dot_stop", 1) != 0);
+			m_ttsRandomStyle = (settingsKv->GetInt("tts_random_style", 0) != 0);
+			m_ttsEngine = settingsKv->GetString("tts_engine", m_ttsEngine.c_str());
+			m_sapiVoice = settingsKv->GetString("sapi_voice", m_sapiVoice.c_str());
+			m_masterVolume = settingsKv->GetFloat("master_volume", 1.0f);
+			m_ttsPitch = settingsKv->GetFloat("tts_pitch", m_ttsPitch);
+			m_ttsVolume = settingsKv->GetFloat("tts_volume", m_ttsVolume);
+			m_autoHide = (settingsKv->GetInt("autohide", m_autoHide ? 1 : 0) != 0);
+			m_dblClickPreview = (settingsKv->GetInt("dblclick_preview", m_dblClickPreview ? 1 : 0) != 0);
+			m_ttsJitter = (settingsKv->GetInt("tts_jitter", m_ttsJitter ? 1 : 0) != 0);
+			m_ttsWhisper = (settingsKv->GetInt("tts_whisper", m_ttsWhisper ? 1 : 0) != 0);
+			m_ttsAutoSay = (settingsKv->GetInt("tts_autosay", m_ttsAutoSay ? 1 : 0) != 0);
+		}
 	}
-
 	// JSON is the source of scalars; the VDF values above only seed a missing file.
 	LoadSettingsJson();
 
