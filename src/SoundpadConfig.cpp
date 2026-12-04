@@ -253,6 +253,7 @@ void CSoundpadConfig::LoadSettingsJson()
 		return;
 	}
 
+	const bool hadVersion = document.HasMember("version");
 	ApplySettingDefaults();
 	for (const SoundpadSettingDef& setting : kSoundpadSettings)
 	{
@@ -279,6 +280,9 @@ void CSoundpadConfig::LoadSettingsJson()
 
 	if (m_ttsEngine != "klatter" && m_ttsEngine != "sapi")
 		m_ttsEngine = "klatter";
+
+	if (hadVersion)
+		SaveSettingsJson();
 }
 
 void CSoundpadConfig::SaveSettingsJson() const
