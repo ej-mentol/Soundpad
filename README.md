@@ -144,9 +144,6 @@ rewrites the library explicitly.
 
 ## Limitations
 
-See `KNOWN_ISSUES.md` for the current list of knowingly incomplete behavior.
-The bullets below cover the build and distribution constraints.
-
 - Broadcasting requires VoiceExtension; without it sounds are local only.
 - Effect processing (reverb, tremolo, fades) and the timeline slicer are
   disabled in this build. They only ever worked on WAV because Soundpad decodes
@@ -177,6 +174,34 @@ cmake -S . -B build -A Win32 ^
   -DVGUI2EXTENSION_SOURCE_PATH=../VGUI2Extension
 cmake --build build --config Release
 ```
+
+## Known issues
+
+Version 0.0.2-dev is a development snapshot. These are knowingly incomplete
+behaviors, not commitments to a fix date:
+
+- `%name%` expands to the local player's name; the spectated/crosshair player
+  is not resolved yet.
+- Macros are provisional: they can be created, played and deleted, but the
+  feature is not part of the stable surface and may change.
+- OGG files have no local preview or monitor; broadcasting them through
+  VoiceExtension works. Reverb, Zigzag and slicing remain WAV-only.
+- Sounds that exist only inside a mounted game archive have no local monitor;
+  broadcasting still works.
+- `sp_autohide` and the Auto-hide checkbox are persisted but have no effect.
+- A map change or game exit can wait for an in-flight TTS synthesis or monitor
+  decode to finish, because worker threads are joined on shutdown.
+- Editing the library rewrites the whole `soundpad.vdf`; on a very large
+  library this can cause a short hitch.
+- `settings.json` is the only persisted source for scalar settings. If it
+  cannot be written, the change is not persisted and is not copied back into
+  the VDF.
+- A library with zero categories stays empty instead of restoring the demo
+  library; the demo content is only created when no VDF exists.
+- CMake requires `thirdparty/rapidjson` inside the MetaHook checkout
+  (initialized submodules); a clone without it fails validation.
+- `sp_selftest_config` is a manual command and has not been exercised in a
+  live game session yet.
 
 ## License
 
