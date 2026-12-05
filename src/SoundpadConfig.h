@@ -38,7 +38,7 @@ struct SequenceStep
 	std::string soundPath;
 	float startSec = 0.0f;      // Slice start
 	float endSec = 0.0f;        // Slice end (0 = to end of sound)
-	int repeats = 1;            // Number of repetitions (e.g. 4 times "sec")
+	int repeats = 1;            // Number of repetitions
 	float pauseAfterSec = 0.0f; // Gap before next step in seconds
 	float volume = 1.0f;
 	float pitch = 1.0f;
@@ -52,15 +52,15 @@ struct SequenceStep
 
 struct SequenceItem
 {
-	std::string name;           // Macro name (e.g. "Security Stutter")
+	std::string name;           // Macro name
 	std::string hotkey;
 	std::vector<SequenceStep> steps;
 };
 
 struct ChatAliasItem
 {
-	std::string command;               // Chat command/word e.g. "noo", "kick"
-	std::string soundPath;             // Sound file e.g. "scientist/nooo.wav"
+	std::string command;               // Chat command/word
+	std::string soundPath;             // Relative sound path
 	float volume = 1.0f;              // 0.0 .. 1.0
 	float pitch = 1.0f;               // 0.5 .. 2.0
 	float cooldown = 2.0f;             // Seconds between executions
@@ -144,7 +144,7 @@ public:
 	const std::vector<CategoryNode>& GetCategories() const { return m_categories; }
 	std::vector<CategoryNode>& GetCategories() { return m_categories; }
 
-	// Finds sounds matching category path (e.g. "Half-Life/Barney").
+	// Finds sounds matching category path (e.g. "Parent/Child").
 	std::vector<SoundItem> GetSoundsForCategory(const std::string& categoryPath) const;
 
 	// Random sound queries
@@ -249,7 +249,7 @@ public:
 
 private:
 	CSoundpadConfig();
-	void PopulateDefaults();
+	void ResetContent();
 	void LoadSettingsJson();
 	void SaveSettingsJson() const;
 	void ApplySettingDefaults();

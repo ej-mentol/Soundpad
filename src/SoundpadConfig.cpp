@@ -411,133 +411,15 @@ CSoundpadConfig& CSoundpadConfig::Get()
 CSoundpadConfig::CSoundpadConfig()
 {
 	m_configFilePath = "soundpad/soundpad.vdf";
-	PopulateDefaults();
+	ResetContent();
 }
 
-void CSoundpadConfig::PopulateDefaults()
+void CSoundpadConfig::ResetContent()
 {
 	m_categories.clear();
-
-	CategoryNode hl;
-	hl.name = "Half-Life";
-
-	CategoryNode barney;
-	barney.name = "Barney";
-	barney.sounds.emplace_back(SoundItem{ "Launch Barney", "barney/c2a2_ba_launch.wav", 1.0f, 1.0f, "" }); //-V691
-	barney.sounds.emplace_back(SoundItem{ "Bring it on", "barney/ba_bring.wav", 1.0f, 1.0f, "" });
-	barney.sounds.emplace_back(SoundItem{ "Yes Sir", "barney/yessir.wav", 1.0f, 1.0f, "" });
-	barney.sounds.emplace_back(SoundItem{ "Open It", "barney/openit.wav", 1.0f, 1.0f, "" });
-	hl.subcategories.push_back(std::move(barney));
-
-	CategoryNode hgrunt;
-	hgrunt.name = "HGrunt";
-	hgrunt.sounds.emplace_back(SoundItem{ "Kick!", "hgrunt/kick!.wav", 1.0f, 1.0f, "" });
-	hgrunt.sounds.emplace_back(SoundItem{ "Charge", "hgrunt/c2a2_hg_charge.wav", 1.0f, 1.0f, "" });
-	hgrunt.sounds.emplace_back(SoundItem{ "Check In", "hgrunt/checkin.wav", 1.0f, 1.0f, "" });
-	hl.subcategories.push_back(std::move(hgrunt));
-
-	CategoryNode scientist;
-	scientist.name = "Scientist";
-	scientist.sounds.emplace_back(SoundItem{ "Scream", "scientist/scream01.wav", 1.0f, 1.0f, "" });
-	scientist.sounds.emplace_back(SoundItem{ "Nooo!", "scientist/nooo.wav", 1.0f, 1.0f, "" });
-	scientist.sounds.emplace_back(SoundItem{ "Fellow Scientist", "scientist/hello.wav", 1.0f, 1.0f, "" });
-	hl.subcategories.push_back(std::move(scientist));
-
-	m_categories.push_back(std::move(hl));
-
-	CategoryNode sfx;
-	sfx.name = "Buttons & SFX";
-	sfx.sounds.emplace_back(SoundItem{ "Bell", "buttons/bell1.wav", 1.0f, 1.0f, "" });
-	sfx.sounds.emplace_back(SoundItem{ "Button 1", "buttons/button1.wav", 1.0f, 1.0f, "" });
-	sfx.sounds.emplace_back(SoundItem{ "Spark", "buttons/spark5.wav", 1.0f, 1.0f, "" });
-	m_categories.push_back(std::move(sfx));
-
-	// Default Game Reactions
 	m_reactions.clear();
-	{
-		ReactionItem r1;
-		r1.id = "death_generic";
-		r1.soundPath = "debris/debris7.wav";
-		r1.condition = "GENERIC";
-		r1.chance = 39.0f;
-		r1.cooldown = 3.0f;
-		r1.volume = 1.0f;
-		m_reactions.push_back(r1);
-
-		ReactionItem r2;
-		r2.id = "death_poison";
-		r2.soundPath = "scientist/nooo.wav";
-		r2.condition = "POISON";
-		r2.chance = 45.0f;
-		r2.cooldown = 3.0f;
-		r2.volume = 1.0f;
-		m_reactions.push_back(r2);
-
-		ReactionItem r3;
-		r3.id = "kill_monster";
-		r3.soundPath = "barney/ba_bring.wav";
-		r3.eventType = ReactionEventType::Kill;
-		r3.condition = "Monster";
-		r3.chance = 20.0f;
-		r3.cooldown = 4.0f;
-		r3.volume = 1.0f;
-		m_reactions.push_back(r3);
-	}
-
-	// Default Macro Sequence
 	m_sequences.clear();
-	{
-		SequenceItem seq;
-		seq.name = "Security Stutter";
-		seq.hotkey = "KP_5";
-
-		SequenceStep step1;
-		step1.soundPath = "barney/c2a2_ba_launch.wav"; //-V691
-		step1.startSec = 0.0f;
-		step1.endSec = 0.24f; // "sec..."
-		step1.repeats = 4;    // sec-sec-sec-sec
-		step1.pauseAfterSec = 0.02f;
-		step1.volume = 1.0f;
-		step1.pitch = 1.0f;
-		step1.pitchStep = 0.03f;
-		seq.steps.push_back(step1);
-
-		SequenceStep step2;
-		step2.soundPath = "barney/c2a2_ba_launch.wav"; //-V691
-		step2.startSec = 0.0f;
-		step2.endSec = 2.0f; // "...urity!"
-		step2.volume = 1.0f;
-		step2.pitch = 1.12f;
-		seq.steps.push_back(step2);
-
-		m_sequences.push_back(seq);
-	}
-
-	// Default Chat Aliases
 	m_chatAliases.clear();
-	{
-		ChatAliasItem a1;
-		a1.command = "noo";
-		a1.soundPath = "scientist/nooo.wav";
-		a1.volume = 1.0f;
-		a1.cooldown = 2.0f;
-		m_chatAliases.push_back(a1);
-
-		ChatAliasItem a2;
-		a2.command = "kick";
-		a2.soundPath = "hgrunt/kick!.wav";
-		a2.volume = 1.0f;
-		a2.cooldown = 2.0f;
-		m_chatAliases.push_back(a2);
-
-		ChatAliasItem a3;
-		a3.command = "scream";
-		a3.soundPath = "scientist/scream01.wav";
-		a3.volume = 1.0f;
-		a3.cooldown = 2.0f;
-		m_chatAliases.push_back(a3);
-	}
-
 	m_bannedPlayers.clear();
 	m_dotStopEnabled = true;
 }
@@ -907,7 +789,7 @@ void CSoundpadConfig::Load()
 	{
 		if (!configFileExists)
 		{
-			PopulateDefaults();
+			ResetContent();
 			LoadSettingsJson();
 			Save();
 		}

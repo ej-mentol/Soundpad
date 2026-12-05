@@ -3039,7 +3039,7 @@ void CSoundpadFrame::OnMoveToCategory()
 	m_dialogAction = DialogAction::MoveToCategory;
 	SafeCloseDialog(m_hInputDialog);
 
-	std::string prompt = "Enter destination category path (for example Half-Life/Barney):";
+	std::string prompt = "Enter destination category path (for example Parent/Child):";
 
 	m_hInputDialog = new vgui::InputDialog(this, "Move to Category", prompt.c_str());
 	m_hInputDialog->AddActionSignalTarget(this);

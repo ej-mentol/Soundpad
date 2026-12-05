@@ -140,7 +140,9 @@ the UI uses. The VDF is left untouched by migration and simply stops emitting
 scalar keys on its next save.
 
 Changes are written as they are made; `Save` in the window or `sp_save`
-rewrites the library explicitly.
+rewrites the library explicitly. A fresh install starts with an empty
+library; no built-in categories, sounds, macros, reactions or aliases are
+created.
 
 ## Limitations
 
@@ -193,8 +195,6 @@ cmake --build build --config Release
 - `settings.json` is the only persisted source for scalar settings. If it
   cannot be written, the change is not persisted and is not copied back into
   the VDF.
-- A library with zero categories stays empty instead of restoring the demo
-  library; the demo content is only created when no VDF exists.
 - CMake requires `thirdparty/rapidjson` inside the MetaHook checkout
   (initialized submodules); a clone without it fails validation.
 - `sp_selftest_config` is a manual command and has not been exercised in a
